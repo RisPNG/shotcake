@@ -300,9 +300,11 @@ fn compose_pipewire(
             "pipewiresrc name=source0 path={node_id} client-name=Shotcake provide-clock=false ! video/x-raw ! queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! videocrop name=crop0 ! identity name=composed ! {tail}"
         )?;
     } else {
+        // Live aggregation can sample the monotonic clock before the pipeline enters PLAYING.
+        let start_time = if recording { "zero" } else { "first" };
         write!(
             description,
-            "compositor name=desktop background=black latency=100000000 start-time-selection=first max-threads=2 force-live={recording}"
+            "compositor name=desktop background=black latency=100000000 start-time-selection={start_time} max-threads=2 force-live={recording}"
         )?;
         for (index, stream) in streams.iter().enumerate() {
             write!(
