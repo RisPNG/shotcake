@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Shotcake Print Screen
+Comment=Open the Shotcake selector with Print Screen on X11
+Exec=shotcake x11-hotkey
+Icon=com.rispeng.Shotcake
+Terminal=false
+NoDisplay=true

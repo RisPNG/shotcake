@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Shotcake
+Comment=Take a screenshot or record your screen
+Exec=shotcake
+Icon=com.rispeng.Shotcake
+Terminal=false
+Categories=Utility;
+Actions=Settings;
+
+[Desktop Action Settings]
+Name=Settings
+Exec=shotcake settings

@@ -1,0 +1,27 @@
+.shotcake-panel {
+  margin: 24px;
+  padding: 14px;
+  spacing: 8px;
+}
+
+.shotcake-row {
+  spacing: 8px;
+}
+
+.shotcake-scrim {
+  background-color: rgba(0, 0, 0, 0.34);
+}
+
+.shotcake-outline {
+  border: 1px solid black;
+}
+
+.shotcake-outline-inner {
+  border: 1px solid white;
+}
+
+.shotcake-handle {
+  background-color: white;
+  border: 1px solid black;
+  border-radius: 12px;
+}

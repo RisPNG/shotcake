@@ -1,0 +1,232 @@
+mod capture;
+mod linux;
+mod settings;
+
+use std::io::BufRead;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use anyhow::{Context, Result, bail};
+
+use crate::capture::{Frame, Mode, Target};
+use crate::linux::{media, x11};
+
+const HELP: &str = "Shotcake\n\nUsage:\n  shotcake             Open the capture selector\n  shotcake settings    Choose where captures are saved\n  shotcake --version   Show the installed version";
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("Shotcake: {error:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    match args.as_slice() {
+        [] | ["show"] => {
+            if is_x11() {
+                open_gtk("x11.js")
+            } else {
+                let status = Command::new("gdbus")
+                    .args([
+                        "call",
+                        "--session",
+                        "--dest",
+                        "org.gnome.Shell",
+                        "--object-path",
+                        "/com/rispeng/Shotcake",
+                        "--method",
+                        "com.rispeng.Shotcake.Show",
+                    ])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()?;
+                if !status.success() {
+                    bail!("Enable the Shotcake GNOME Shell extension to open the selector.");
+                }
+                Ok(())
+            }
+        }
+        ["help" | "-h" | "--help"] => {
+            println!("{HELP}");
+            Ok(())
+        }
+        ["-V" | "--version"] => {
+            println!("Shotcake {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        ["settings"] => open_gtk("settings.js"),
+        ["x11"] if is_x11() => open_gtk("x11.js"),
+        ["x11-hotkey"] => {
+            if is_x11() {
+                x11::listen(|| {
+                    match std::env::current_exe()
+                        .and_then(|exe| Command::new(exe).arg("x11").spawn())
+                    {
+                        Ok(mut child) => {
+                            std::thread::spawn(move || child.wait());
+                        }
+                        Err(error) => eprintln!("Shotcake: Could not open the selector: {error}"),
+                    }
+                })?;
+            }
+            Ok(())
+        }
+        ["x11-layout"] => {
+            println!(
+                "{}",
+                serde_json::to_string(&x11::Desktop::connect()?.layout()?)?
+            );
+            Ok(())
+        }
+        ["x11-pick-region"] => {
+            println!("{}", serde_json::to_string(&x11::pick_region()?)?);
+            Ok(())
+        }
+        ["locations"] => {
+            println!("{}", serde_json::to_string(&settings::locations()?)?);
+            Ok(())
+        }
+        ["set-folder", mode, folder] => settings::set_folder(mode.parse()?, Path::new(folder)),
+        ["reset-folder", mode] => settings::reset_folder(mode.parse()?),
+        ["capture-x11", mode, target @ ..] if !target.is_empty() => {
+            let mode = mode.parse()?;
+            let path = capture_x11(mode, target.join(" ").parse()?)?;
+            println!("{}", path.display());
+            Ok(())
+        }
+        ["capture-pipewire", mode, width, height, sources @ ..] if !sources.is_empty() => {
+            let mode = mode.parse()?;
+            let path = capture_pipewire(mode, width.parse()?, height.parse()?, sources)?;
+            println!("{}", path.display());
+            Ok(())
+        }
+        _ => bail!("Unknown command. Run shotcake --help."),
+    }
+}
+
+fn is_x11() -> bool {
+    match std::env::var("XDG_SESSION_TYPE").as_deref() {
+        Ok("x11") => true,
+        Ok("wayland") => false,
+        _ => std::env::var_os("DISPLAY").is_some() && std::env::var_os("WAYLAND_DISPLAY").is_none(),
+    }
+}
+
+fn open_gtk(script: &str) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let installed_script = exe
+        .ancestors()
+        .nth(2)
+        .context("Could not locate the installation prefix.")?
+        .join("share/shotcake/ui")
+        .join(script);
+    let path = match std::env::var_os("SHOTCAKE_UI_DIR") {
+        Some(path) => PathBuf::from(path).join(script),
+        None if installed_script.is_file() => installed_script,
+        None => Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("ui")
+            .join(script),
+    };
+    let status = Command::new("gjs")
+        .arg("-m")
+        .arg(&path)
+        .env("SHOTCAKE_BIN", exe)
+        .status()
+        .with_context(|| format!("Could not start {}", path.display()))?;
+    if !status.success() {
+        bail!("The Shotcake window closed with {status}.");
+    }
+    Ok(())
+}
+
+fn recording_stop() -> Result<Arc<AtomicBool>> {
+    let stop = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stop))?;
+    signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stop))?;
+
+    let requested = Arc::clone(&stop);
+    std::thread::spawn(move || {
+        let mut input = String::new();
+        let _ = std::io::stdin().lock().read_line(&mut input);
+        requested.store(true, Ordering::Relaxed);
+    });
+    Ok(stop)
+}
+
+fn capture_x11(mode: Mode, target: Target) -> Result<PathBuf> {
+    let desktop = x11::Desktop::connect()?;
+    capture::save(mode, |output| match mode {
+        Mode::Screenshot => {
+            let Frame {
+                width,
+                height,
+                pixels,
+            } = desktop.grab(target)?;
+            let mut encoder = png::Encoder::new(std::fs::File::create(output)?, width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header()?;
+            writer.write_image_data(&pixels)?;
+            writer.finish()?;
+            Ok(())
+        }
+        Mode::Recording => {
+            let mut source = desktop.source(target)?;
+            let first = source.frame()?;
+            let (width, height) = (first.width, first.height);
+            let mut first = Some(first);
+            let stop = recording_stop()?;
+            media::record_rgba(width, height, output, &stop, || {
+                let frame = match first.take() {
+                    Some(frame) => frame,
+                    None => source.frame()?,
+                };
+                if (frame.width, frame.height) != (width, height) {
+                    bail!("The recording source changed size.");
+                }
+                Ok(frame.pixels)
+            })
+        }
+    })
+}
+
+fn capture_pipewire(mode: Mode, width: u32, height: u32, sources: &[&str]) -> Result<PathBuf> {
+    if width == 0 || height == 0 || width > 32_768 || height > 32_768 {
+        bail!("Invalid capture dimensions.");
+    }
+    let mut streams = Vec::with_capacity(sources.len());
+    for source in sources {
+        let parts: Vec<_> = source.split(':').collect();
+        let [node, x, y, w, h] = parts.as_slice() else {
+            bail!("The compositor sent an invalid capture source.");
+        };
+        let stream = media::PipeWireStream {
+            node_id: node.parse()?,
+            x: x.parse()?,
+            y: y.parse()?,
+            width: w.parse()?,
+            height: h.parse()?,
+        };
+        if stream.width == 0
+            || stream.height == 0
+            || stream.x.saturating_add(stream.width) > width
+            || stream.y.saturating_add(stream.height) > height
+        {
+            bail!("The compositor sent a source outside the capture area.");
+        }
+        streams.push(stream);
+    }
+
+    capture::save(mode, |output| match mode {
+        Mode::Screenshot => media::screenshot_pipewire(&streams, width, height, output),
+        Mode::Recording => {
+            let stop = recording_stop()?;
+            media::record_pipewire(&streams, width, height, output, &stop)
+        }
+    })
+}
