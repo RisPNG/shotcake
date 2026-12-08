@@ -1,6 +1,6 @@
 {
   "uuid": "shotcake@rispeng.com",
   "name": "Shotcake",
-  "description": "Take screenshots and record from the Print Screen selector.",
+  "description": "Choose what to screenshot or record.",
   "shell-version": ["48"]
 }

@@ -2,7 +2,7 @@
 Type=Application
 Name=Shotcake
 Comment=Take a screenshot or record your screen
-Exec=shotcake
+Exec=shotcake show
 Icon=com.rispeng.Shotcake
 Terminal=false
 Categories=Utility;

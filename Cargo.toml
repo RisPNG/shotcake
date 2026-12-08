@@ -1,6 +1,6 @@
 [package]
 name = "shotcake"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 license = "0BSD"
@@ -19,4 +19,4 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 signal-hook = "0.4"
 tempfile = "3"
-x11rb = { version = "0.14", features = ["composite", "image", "randr", "shm"] }
+x11rb = { version = "0.14", features = ["composite", "image", "randr", "shm", "xfixes"] }

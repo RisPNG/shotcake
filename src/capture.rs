@@ -84,7 +84,15 @@ impl std::str::FromStr for Target {
     }
 }
 
-pub(crate) fn save(mode: Mode, write_capture: impl FnOnce(&Path) -> Result<()>) -> Result<PathBuf> {
+pub(crate) enum CaptureOutcome {
+    Save,
+    Discard,
+}
+
+pub(crate) fn save(
+    mode: Mode,
+    write_capture: impl FnOnce(&Path) -> Result<CaptureOutcome>,
+) -> Result<Option<PathBuf>> {
     let folder = crate::settings::folder(mode)?;
     std::fs::create_dir_all(&folder)
         .with_context(|| format!("Could not create {}", folder.display()))?;
@@ -94,7 +102,9 @@ pub(crate) fn save(mode: Mode, write_capture: impl FnOnce(&Path) -> Result<()>) 
         .tempfile_in(&folder)
         .with_context(|| format!("Could not create a capture in {}", folder.display()))?;
 
-    write_capture(partial.path())?;
+    if matches!(write_capture(partial.path())?, CaptureOutcome::Discard) {
+        return Ok(None);
+    }
     if partial.as_file().metadata()?.len() == 0 {
         bail!("The capture produced an empty file.");
     }
@@ -112,5 +122,5 @@ pub(crate) fn save(mode: Mode, write_capture: impl FnOnce(&Path) -> Result<()>) 
         .persist_noclobber(&destination)
         .map_err(|error| anyhow!(error.error))
         .with_context(|| format!("Could not save {}", destination.display()))?;
-    Ok(destination)
+    Ok(Some(destination))
 }

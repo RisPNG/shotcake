@@ -6,14 +6,13 @@ use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
 
-use crate::capture::{Frame, Mode, Target};
+use crate::capture::{CaptureOutcome, Frame, Mode, Rect, Target};
 use crate::linux::{media, x11};
 
-const HELP: &str = "Shotcake\n\nUsage:\n  shotcake             Open the capture selector\n  shotcake settings    Choose where captures are saved\n  shotcake --version   Show the installed version";
+const HELP: &str = "Shotcake\n\nUsage:\n  shotcake show        Open the capture selector\n  shotcake settings    Choose where captures are saved\n  shotcake --version   Show the installed version";
 
 fn main() {
     if let Err(error) = run() {
@@ -61,21 +60,6 @@ fn run() -> Result<()> {
         }
         ["settings"] => open_gtk("settings.js"),
         ["x11"] if is_x11() => open_gtk("x11.js"),
-        ["x11-hotkey"] => {
-            if is_x11() {
-                x11::listen(|| {
-                    match std::env::current_exe()
-                        .and_then(|exe| Command::new(exe).arg("x11").spawn())
-                    {
-                        Ok(mut child) => {
-                            std::thread::spawn(move || child.wait());
-                        }
-                        Err(error) => eprintln!("Shotcake: Could not open the selector: {error}"),
-                    }
-                })?;
-            }
-            Ok(())
-        }
         ["x11-layout"] => {
             println!(
                 "{}",
@@ -87,6 +71,30 @@ fn run() -> Result<()> {
             println!("{}", serde_json::to_string(&x11::pick_region()?)?);
             Ok(())
         }
+        ["x11-outline", x, y, width, height, red, green, blue] => x11::Desktop::connect()?
+            .outline_region(
+                Rect {
+                    x: x.parse()?,
+                    y: y.parse()?,
+                    width: width.parse()?,
+                    height: height.parse()?,
+                },
+                [red.parse()?, green.parse()?, blue.parse()?],
+            ),
+        [
+            "x11-place",
+            window,
+            position @ ("bottom" | "top"),
+            monitor @ ..,
+        ] if monitor.len() <= 1 => x11::Desktop::connect()?.place_window(
+            window.parse()?,
+            monitor.first().copied(),
+            *position == "top",
+        ),
+        ["audio-sources"] => {
+            println!("{}", serde_json::to_string(&media::audio_sources()?)?);
+            Ok(())
+        }
         ["locations"] => {
             println!("{}", serde_json::to_string(&settings::locations()?)?);
             Ok(())
@@ -95,14 +103,20 @@ fn run() -> Result<()> {
         ["reset-folder", mode] => settings::reset_folder(mode.parse()?),
         ["capture-x11", mode, target @ ..] if !target.is_empty() => {
             let mode = mode.parse()?;
-            let path = capture_x11(mode, target.join(" ").parse()?)?;
-            println!("{}", path.display());
+            let (target, cursor, options) = capture_options(target)?;
+            if let Some(path) = capture_x11(mode, target.join(" ").parse()?, cursor, &options)? {
+                println!("{}", path.display());
+            }
             Ok(())
         }
         ["capture-pipewire", mode, width, height, sources @ ..] if !sources.is_empty() => {
             let mode = mode.parse()?;
-            let path = capture_pipewire(mode, width.parse()?, height.parse()?, sources)?;
-            println!("{}", path.display());
+            let (sources, _, options) = capture_options(sources)?;
+            if let Some(path) =
+                capture_pipewire(mode, width.parse()?, height.parse()?, sources, &options)?
+            {
+                println!("{}", path.display());
+            }
             Ok(())
         }
         _ => bail!("Unknown command. Run shotcake --help."),
@@ -144,21 +158,66 @@ fn open_gtk(script: &str) -> Result<()> {
     Ok(())
 }
 
-fn recording_stop() -> Result<Arc<AtomicBool>> {
-    let stop = Arc::new(AtomicBool::new(false));
-    signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stop))?;
-    signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stop))?;
-
-    let requested = Arc::clone(&stop);
+fn recording_control() -> Result<Arc<media::RecordingControl>> {
+    let control = Arc::new(media::RecordingControl::default());
+    let mut signals = signal_hook::iterator::Signals::new([
+        signal_hook::consts::SIGINT,
+        signal_hook::consts::SIGTERM,
+    ])?;
+    let on_signal = Arc::clone(&control);
     std::thread::spawn(move || {
-        let mut input = String::new();
-        let _ = std::io::stdin().lock().read_line(&mut input);
-        requested.store(true, Ordering::Relaxed);
+        if signals.forever().next().is_some() {
+            on_signal.command("stop");
+        }
     });
-    Ok(stop)
+    let on_input = Arc::clone(&control);
+    std::thread::spawn(move || {
+        for line in std::io::stdin()
+            .lock()
+            .lines()
+            .map_while(std::io::Result::ok)
+        {
+            if !on_input.command(line.trim()) {
+                return;
+            }
+        }
+        on_input.command("stop");
+    });
+    Ok(control)
 }
 
-fn capture_x11(mode: Mode, target: Target) -> Result<PathBuf> {
+fn capture_options<'a>(
+    arguments: &'a [&'a str],
+) -> Result<(&'a [&'a str], bool, media::RecordingOptions)> {
+    let option_index = arguments.iter().position(|arg| arg.starts_with("--"));
+    let (target, flags) = arguments.split_at(option_index.unwrap_or(arguments.len()));
+    let mut cursor = false;
+    let mut options = media::RecordingOptions::default();
+    for flag in flags {
+        match *flag {
+            "--cursor" => cursor = true,
+            "--system-audio" => options.system = Some(true),
+            "--system-muted" => options.system = Some(false),
+            flag => {
+                if let Some(device) = flag.strip_prefix("--mic=") {
+                    options.mic = Some((device.to_owned(), true));
+                } else if let Some(device) = flag.strip_prefix("--mic-muted=") {
+                    options.mic = Some((device.to_owned(), false));
+                } else {
+                    bail!("Unknown capture option: {flag}");
+                }
+            }
+        }
+    }
+    Ok((target, cursor, options))
+}
+
+fn capture_x11(
+    mode: Mode,
+    target: Target,
+    cursor: bool,
+    options: &media::RecordingOptions,
+) -> Result<Option<PathBuf>> {
     let desktop = x11::Desktop::connect()?;
     capture::save(mode, |output| match mode {
         Mode::Screenshot => {
@@ -166,22 +225,22 @@ fn capture_x11(mode: Mode, target: Target) -> Result<PathBuf> {
                 width,
                 height,
                 pixels,
-            } = desktop.grab(target)?;
+            } = desktop.grab(target, cursor)?;
             let mut encoder = png::Encoder::new(std::fs::File::create(output)?, width, height);
             encoder.set_color(png::ColorType::Rgba);
             encoder.set_depth(png::BitDepth::Eight);
             let mut writer = encoder.write_header()?;
             writer.write_image_data(&pixels)?;
             writer.finish()?;
-            Ok(())
+            Ok(CaptureOutcome::Save)
         }
         Mode::Recording => {
-            let mut source = desktop.source(target)?;
+            let control = recording_control()?;
+            let mut source = desktop.source(target, cursor)?;
             let first = source.frame()?;
             let (width, height) = (first.width, first.height);
             let mut first = Some(first);
-            let stop = recording_stop()?;
-            media::record_rgba(width, height, output, &stop, || {
+            let captured = media::record_rgba(width, height, output, &control, options, || {
                 let frame = match first.take() {
                     Some(frame) => frame,
                     None => source.frame()?,
@@ -190,12 +249,23 @@ fn capture_x11(mode: Mode, target: Target) -> Result<PathBuf> {
                     bail!("The recording source changed size.");
                 }
                 Ok(frame.pixels)
-            })
+            });
+            if control.discarded() {
+                Ok(CaptureOutcome::Discard)
+            } else {
+                captured.map(|()| CaptureOutcome::Save)
+            }
         }
     })
 }
 
-fn capture_pipewire(mode: Mode, width: u32, height: u32, sources: &[&str]) -> Result<PathBuf> {
+fn capture_pipewire(
+    mode: Mode,
+    width: u32,
+    height: u32,
+    sources: &[&str],
+    options: &media::RecordingOptions,
+) -> Result<Option<PathBuf>> {
     if width == 0 || height == 0 || width > 32_768 || height > 32_768 {
         bail!("Invalid capture dimensions.");
     }
@@ -223,10 +293,19 @@ fn capture_pipewire(mode: Mode, width: u32, height: u32, sources: &[&str]) -> Re
     }
 
     capture::save(mode, |output| match mode {
-        Mode::Screenshot => media::screenshot_pipewire(&streams, width, height, output),
+        Mode::Screenshot => {
+            media::screenshot_pipewire(&streams, width, height, output)?;
+            Ok(CaptureOutcome::Save)
+        }
         Mode::Recording => {
-            let stop = recording_stop()?;
-            media::record_pipewire(&streams, width, height, output, &stop)
+            let control = recording_control()?;
+            let captured =
+                media::record_pipewire(&streams, width, height, output, &control, options);
+            if control.discarded() {
+                Ok(CaptureOutcome::Discard)
+            } else {
+                captured.map(|()| CaptureOutcome::Save)
+            }
         }
     })
 }

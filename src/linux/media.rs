@@ -2,7 +2,6 @@ use std::fmt::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -10,11 +9,133 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
+use serde::Serialize;
 
 const FPS: u64 = 30;
 const FRAME_TIME: Duration = Duration::from_nanos(1_000_000_000 / FPS);
 const START_TIMEOUT: Duration = Duration::from_secs(12);
 const STOP_TIMEOUT: Duration = Duration::from_secs(8);
+const VIDEO_ENCODER: &str = "videoconvert ! video/x-raw,format=I420 ! vp8enc deadline=1 cpu-used=6 threads=2 keyframe-max-dist=60 ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=200000000 ! mux.video_0";
+const RECORDING_EVENTS: &[gst::MessageType] = &[gst::MessageType::Eos, gst::MessageType::Error];
+
+#[derive(Default)]
+pub(crate) struct RecordingOptions {
+    pub mic: Option<(String, bool)>,
+    pub system: Option<bool>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum RecordingPhase {
+    #[default]
+    Running,
+    Paused,
+    Stopping,
+    Discarded,
+}
+
+#[derive(Clone, Copy, Default)]
+struct RecordingState {
+    phase: RecordingPhase,
+    mic: Option<bool>,
+    system: Option<bool>,
+}
+
+#[derive(Default)]
+pub(crate) struct RecordingControl(Mutex<RecordingState>);
+
+impl RecordingControl {
+    pub(crate) fn command(&self, command: &str) -> bool {
+        let mut state = self.0.lock().expect("Recording control lock");
+        if matches!(
+            state.phase,
+            RecordingPhase::Stopping | RecordingPhase::Discarded
+        ) {
+            return false;
+        }
+        match command {
+            "pause" => state.phase = RecordingPhase::Paused,
+            "resume" => state.phase = RecordingPhase::Running,
+            "" | "stop" => state.phase = RecordingPhase::Stopping,
+            "discard" => state.phase = RecordingPhase::Discarded,
+            "mic on" => state.mic = Some(true),
+            "mic off" => state.mic = Some(false),
+            "system on" => state.system = Some(true),
+            "system off" => state.system = Some(false),
+            _ => (),
+        }
+        !matches!(
+            state.phase,
+            RecordingPhase::Stopping | RecordingPhase::Discarded
+        )
+    }
+
+    pub(crate) fn discarded(&self) -> bool {
+        self.0.lock().expect("Recording control lock").phase == RecordingPhase::Discarded
+    }
+}
+
+#[derive(Serialize)]
+struct AudioInput {
+    id: String,
+    label: String,
+}
+
+#[derive(Default, Serialize)]
+pub(crate) struct AudioSources {
+    inputs: Vec<AudioInput>,
+    system: bool,
+    #[serde(skip)]
+    monitor: Option<String>,
+}
+
+pub(crate) fn audio_sources() -> Result<AudioSources> {
+    gst::init().context("Start GStreamer")?;
+    let Some(provider) =
+        gst::DeviceProviderFactory::find("pulsedeviceprovider").and_then(|factory| factory.get())
+    else {
+        return Ok(AudioSources::default());
+    };
+    if provider.start().is_err() {
+        return Ok(AudioSources::default());
+    }
+    let devices = provider.devices();
+    provider.stop();
+    let default_monitor = devices
+        .iter()
+        .find(|device| {
+            device.has_classes("Audio/Sink")
+                && device
+                    .properties()
+                    .is_some_and(|properties| properties.get::<bool>("is-default").unwrap_or(false))
+        })
+        .map(|device| format!("{}.monitor", device.property::<String>("internal-name")));
+    let mut sources = AudioSources::default();
+    for device in devices
+        .iter()
+        .filter(|device| device.has_classes("Audio/Source"))
+    {
+        let id = device.property::<String>("internal-name");
+        if id.ends_with(".monitor")
+            || device.properties().is_some_and(|properties| {
+                properties.get::<&str>("device.class").ok() == Some("monitor")
+            })
+        {
+            if default_monitor.as_ref() == Some(&id) {
+                sources.system = true;
+                sources.monitor = Some(id);
+            }
+        } else {
+            sources.inputs.push(AudioInput {
+                id,
+                label: device.display_name().to_string(),
+            });
+        }
+    }
+    sources
+        .inputs
+        .sort_by(|left, right| left.label.cmp(&right.label));
+    Ok(sources)
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PipeWireStream {
@@ -28,9 +149,40 @@ pub(crate) struct PipeWireStream {
 struct CapturePipeline(gst::Pipeline);
 
 impl CapturePipeline {
-    fn open(description: &str, output: &Path) -> Result<Self> {
+    fn open(
+        mut description: String,
+        output: &Path,
+        options: Option<&RecordingOptions>,
+    ) -> Result<Self> {
         gst::init().context("Start GStreamer")?;
-        let pipeline = gst::parse::launch(description)
+        let monitor = if options.is_some_and(|options| options.system.is_some()) {
+            Some(
+                audio_sources()?
+                    .monitor
+                    .context("System audio is unavailable")?,
+            )
+        } else {
+            None
+        };
+        if let Some(options) = options {
+            description
+                .push_str(" webmmux name=mux ! filesink name=destination sync=false async=false");
+            if options.mic.is_some() || monitor.is_some() {
+                description.push_str(" audiomixer name=mix force-live=true ignore-inactive-pads=true ! audioconvert ! audioresample ! opusenc ! queue ! mux.audio_0");
+            }
+            for (name, present) in [
+                ("mic", options.mic.is_some()),
+                ("system", monitor.is_some()),
+            ] {
+                if present {
+                    write!(
+                        description,
+                        " pulsesrc name={name}_source client-name=Shotcake provide-clock=false ! queue ! audioconvert ! audioresample ! volume name={name}_volume ! mix."
+                    )?;
+                }
+            }
+        }
+        let pipeline = gst::parse::launch(&description)
             .context("Create the capture pipeline. Check that the GStreamer capture plugins are installed")?
             .downcast::<gst::Pipeline>()
             .map_err(|_| anyhow!("GStreamer did not build a capture pipeline"))?;
@@ -41,6 +193,29 @@ impl CapturePipeline {
             .by_name("destination")
             .context("The capture pipeline has no destination")?
             .set_property("location", output);
+        if let Some(options) = options {
+            for (name, config) in [
+                (
+                    "mic",
+                    options
+                        .mic
+                        .as_ref()
+                        .map(|(device, enabled)| (device.as_str(), *enabled)),
+                ),
+                ("system", monitor.as_deref().zip(options.system)),
+            ] {
+                if let Some((device, enabled)) = config {
+                    pipeline
+                        .by_name(&format!("{name}_source"))
+                        .expect("Audio source")
+                        .set_property("device", device);
+                    pipeline
+                        .by_name(&format!("{name}_volume"))
+                        .expect("Audio volume")
+                        .set_property("mute", !enabled);
+                }
+            }
+        }
         Ok(Self(pipeline))
     }
 
@@ -78,8 +253,9 @@ fn compose_pipewire(
     width: u32,
     height: u32,
     output: &Path,
-    recording: bool,
+    options: Option<&RecordingOptions>,
 ) -> Result<(CapturePipeline, Arc<AtomicBool>)> {
+    let recording = options.is_some();
     ensure!(
         !streams.is_empty(),
         "No PipeWire capture stream was supplied"
@@ -112,7 +288,7 @@ fn compose_pipewire(
         && streams[0].width == width
         && streams[0].height == height;
     let tail = if recording {
-        "videoconvert ! video/x-raw,format=I420 ! vp8enc deadline=1 cpu-used=6 threads=2 keyframe-max-dist=60 ! webmmux ! filesink name=destination sync=false"
+        VIDEO_ENCODER
     } else {
         "videoconvert ! video/x-raw,format=RGBA ! pngenc snapshot=true ! filesink name=destination sync=false"
     };
@@ -150,7 +326,7 @@ fn compose_pipewire(
         }
     }
 
-    let pipeline = CapturePipeline::open(&description, output)?;
+    let pipeline = CapturePipeline::open(description, output, options)?;
     for index in 0..streams.len() {
         if let Some(source) = pipeline.0.by_name(&format!("source{index}"))
             && source.has_property("on-disconnect")
@@ -257,9 +433,154 @@ pub(crate) fn screenshot_pipewire(
     height: u32,
     output: &Path,
 ) -> Result<()> {
-    let (pipeline, _) = compose_pipewire(streams, width, height, output, false)?;
+    let (pipeline, _) = compose_pipewire(streams, width, height, output, None)?;
     let bus = pipeline.start()?;
     wait_for_file(&bus, START_TIMEOUT)
+}
+
+enum RecordingFrames<'a> {
+    PipeWire(Arc<AtomicBool>),
+    Rgba {
+        source: gst_app::AppSrc,
+        frame_size: usize,
+        grab: &'a mut dyn FnMut() -> Result<Vec<u8>>,
+    },
+}
+
+impl CapturePipeline {
+    fn record(&self, mut frames: RecordingFrames<'_>, control: &RecordingControl) -> Result<()> {
+        if control.discarded() {
+            return Ok(());
+        }
+        let bus = self.start()?;
+        let started = Instant::now();
+        let mut next_frame = started;
+        let mut received_frame = false;
+        let mut paused = false;
+        let mic_volume = self.0.by_name("mic_volume");
+        let system_volume = self.0.by_name("system_volume");
+        let mut levels = [None, None];
+        loop {
+            let state = *control.0.lock().expect("Recording control lock");
+            match state.phase {
+                RecordingPhase::Discarded => return Ok(()),
+                RecordingPhase::Stopping if received_frame => break,
+                _ => (),
+            }
+            for ((volume, enabled), current) in
+                [(&mic_volume, state.mic), (&system_volume, state.system)]
+                    .into_iter()
+                    .zip(&mut levels)
+            {
+                if let (Some(volume), Some(enabled)) = (volume, enabled)
+                    && Some(enabled) != *current
+                {
+                    volume.set_property("mute", !enabled);
+                    *current = Some(enabled);
+                }
+            }
+            let now_paused = state.phase == RecordingPhase::Paused && received_frame;
+            if paused != now_paused {
+                self.0
+                    .set_state(if now_paused {
+                        gst::State::Paused
+                    } else {
+                        gst::State::Playing
+                    })
+                    .context(if now_paused {
+                        "Pause the recording"
+                    } else {
+                        "Resume the recording"
+                    })?;
+                paused = now_paused;
+                next_frame = Instant::now();
+            }
+            if !paused {
+                match &mut frames {
+                    RecordingFrames::PipeWire(captured) => {
+                        received_frame = captured.load(Ordering::Acquire);
+                    }
+                    RecordingFrames::Rgba {
+                        source,
+                        frame_size,
+                        grab,
+                    } if Instant::now() >= next_frame => {
+                        let pixels = match grab() {
+                            Ok(pixels) => pixels,
+                            Err(error) if received_frame => {
+                                eprintln!(
+                                    "Recording stopped because the capture source closed: {error:#}"
+                                );
+                                break;
+                            }
+                            Err(error) => return Err(error),
+                        };
+                        ensure!(
+                            pixels.len() == *frame_size,
+                            "The recording source changed size during capture"
+                        );
+                        let mut buffer = gst::Buffer::from_mut_slice(pixels);
+                        buffer
+                            .get_mut()
+                            .context("Access the recording buffer")?
+                            .set_duration(gst::ClockTime::from_nseconds(
+                                FRAME_TIME.as_nanos() as u64
+                            ));
+                        match source.push_buffer(buffer) {
+                            Ok(_) => received_frame = true,
+                            Err(gst::FlowError::Flushing) => (),
+                            Err(flow) => {
+                                if let Some(message) = bus.pop_filtered(&[gst::MessageType::Error])
+                                    && let gst::MessageView::Error(error) = message.view()
+                                {
+                                    bail!("Recording failed: {}", error.error());
+                                }
+                                bail!("The recording pipeline stopped accepting frames: {flow}");
+                            }
+                        }
+                        next_frame = (next_frame + FRAME_TIME).max(Instant::now());
+                    }
+                    RecordingFrames::Rgba { .. } => (),
+                }
+            }
+            let wait = match frames {
+                RecordingFrames::Rgba { .. } if !paused => {
+                    next_frame.saturating_duration_since(Instant::now())
+                }
+                _ => FRAME_TIME,
+            };
+            if let Some(message) = bus.timed_pop_filtered(
+                gst::ClockTime::from_nseconds(wait.as_nanos() as u64),
+                RECORDING_EVENTS,
+            ) {
+                match message.view() {
+                    gst::MessageView::Error(error) => bail!("Recording failed: {}", error.error()),
+                    gst::MessageView::Eos(_) => {
+                        let captured = match frames {
+                            RecordingFrames::PipeWire(captured) => captured.load(Ordering::Acquire),
+                            RecordingFrames::Rgba { .. } => received_frame,
+                        };
+                        ensure!(captured, "The recording ended before any frames arrived");
+                        return Ok(());
+                    }
+                    _ => (),
+                }
+            }
+            if !received_frame && started.elapsed() >= START_TIMEOUT {
+                bail!("No frames arrived from the capture sources");
+            }
+        }
+        if paused {
+            self.0
+                .set_state(gst::State::Playing)
+                .context("Resume the recording to finish it")?;
+        }
+        ensure!(
+            self.0.send_event(gst::event::Eos::new()),
+            "Stop the recording"
+        );
+        wait_for_file(&bus, STOP_TIMEOUT)
+    }
 }
 
 pub(crate) fn record_pipewire(
@@ -267,46 +588,19 @@ pub(crate) fn record_pipewire(
     width: u32,
     height: u32,
     output: &Path,
-    stop: &AtomicBool,
+    control: &RecordingControl,
+    options: &RecordingOptions,
 ) -> Result<()> {
-    let (pipeline, captured) = compose_pipewire(streams, width, height, output, true)?;
-    let bus = pipeline.start()?;
-    let started = Instant::now();
-    let events = [gst::MessageType::Eos, gst::MessageType::Error];
-    while !stop.load(Ordering::Relaxed) {
-        if let Some(message) = bus.timed_pop_filtered(gst::ClockTime::from_mseconds(100), &events) {
-            match message.view() {
-                gst::MessageView::Error(error) => bail!("Recording failed: {}", error.error()),
-                gst::MessageView::Eos(_) => {
-                    ensure!(
-                        captured.load(Ordering::Acquire),
-                        "The recording ended before any frames arrived"
-                    );
-                    return Ok(());
-                }
-                _ => (),
-            }
-        }
-        if started.elapsed() >= START_TIMEOUT && !captured.load(Ordering::Acquire) {
-            bail!("No frames arrived from the capture sources");
-        }
-    }
-    ensure!(
-        captured.load(Ordering::Acquire),
-        "The recording stopped before any frames arrived"
-    );
-    ensure!(
-        pipeline.0.send_event(gst::event::Eos::new()),
-        "Stop the recording"
-    );
-    wait_for_file(&bus, STOP_TIMEOUT)
+    let (pipeline, captured) = compose_pipewire(streams, width, height, output, Some(options))?;
+    pipeline.record(RecordingFrames::PipeWire(captured), control)
 }
 
 pub(crate) fn record_rgba<F>(
     width: u32,
     height: u32,
     output: &Path,
-    stop: &AtomicBool,
+    control: &RecordingControl,
+    options: &RecordingOptions,
     mut grab: F,
 ) -> Result<()>
 where
@@ -318,59 +612,22 @@ where
         "The recording canvas is too large"
     );
     let description = format!(
-        "appsrc name=frames is-live=true format=time max-buffers=2 leaky-type=downstream caps=video/x-raw,format=RGBA,width={width},height={height},framerate={FPS}/1 ! videoconvert ! video/x-raw,format=I420 ! vp8enc deadline=1 cpu-used=6 threads=2 keyframe-max-dist=60 ! webmmux ! filesink name=destination sync=false"
+        "appsrc name=frames is-live=true do-timestamp=true format=time max-buffers=2 max-bytes=0 leaky-type=downstream caps=video/x-raw,format=RGBA,width={width},height={height},framerate={FPS}/1 ! {VIDEO_ENCODER}"
     );
-    let pipeline = CapturePipeline::open(&description, output)?;
+    let pipeline = CapturePipeline::open(description, output, Some(options))?;
     let source = pipeline
         .0
         .by_name("frames")
         .and_then(|source| source.downcast::<gst_app::AppSrc>().ok())
         .context("The recording pipeline has no input")?;
-    let bus = pipeline.start()?;
-    let started = Instant::now();
-    let mut next_frame_at = started;
-    let mut first = true;
-    let mut grab_error = None;
-    while first || !stop.load(Ordering::Relaxed) {
-        let captured_at = Instant::now();
-        let pixels = match grab() {
-            Ok(pixels) => pixels,
-            Err(error) if !first => {
-                grab_error = Some(error);
-                break;
-            }
-            Err(error) => return Err(error),
-        };
-        ensure!(
-            pixels.len() == width as usize * height as usize * 4,
-            "The recording source changed size during capture"
-        );
-        let mut buffer = gst::Buffer::from_mut_slice(pixels);
-        let data = buffer.get_mut().context("Access the recording buffer")?;
-        data.set_pts(gst::ClockTime::from_nseconds(
-            captured_at.duration_since(started).as_nanos() as u64,
-        ));
-        data.set_duration(gst::ClockTime::from_nseconds(FRAME_TIME.as_nanos() as u64));
-        if source.push_buffer(buffer).is_err() {
-            if let Some(message) = bus.pop_filtered(&[gst::MessageType::Error])
-                && let gst::MessageView::Error(error) = message.view()
-            {
-                bail!("Recording failed: {}", error.error());
-            }
-            bail!("The recording pipeline stopped accepting frames");
-        }
-        first = false;
-        next_frame_at = (next_frame_at + FRAME_TIME).max(Instant::now());
-        thread::sleep(next_frame_at.saturating_duration_since(Instant::now()));
-    }
-    source
-        .end_of_stream()
-        .context("Stop feeding recording frames")?;
-    wait_for_file(&bus, STOP_TIMEOUT)?;
-    if let Some(error) = grab_error {
-        eprintln!("Recording stopped because the capture source closed: {error:#}");
-    }
-    Ok(())
+    pipeline.record(
+        RecordingFrames::Rgba {
+            source,
+            frame_size: width as usize * height as usize * 4,
+            grab: &mut grab,
+        },
+        control,
+    )
 }
 
 #[cfg(test)]
@@ -378,18 +635,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn records_raw_frames_and_decodes_a_complete_webm() -> Result<()> {
+    fn recording_omits_paused_time_and_decodes_a_complete_webm() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("capture.webm");
         let (width, height) = (65, 33);
-        let stop = AtomicBool::new(false);
-        let mut frame_count = 0;
-        record_rgba(width, height, &path, &stop, || {
-            frame_count += 1;
-            if frame_count == 6 {
-                stop.store(true, Ordering::Relaxed);
-            }
-            Ok([220, 40, 25, 255].repeat((width * height) as usize))
+        let control = RecordingControl::default();
+        let (pause, paused) = std::sync::mpsc::sync_channel(1);
+        std::thread::scope(|scope| {
+            let resume = &control;
+            scope.spawn(move || {
+                if paused.recv_timeout(Duration::from_secs(3)).is_ok() {
+                    std::thread::sleep(Duration::from_secs(1));
+                    resume.command("resume");
+                }
+            });
+            let mut frame_count = 0;
+            record_rgba(
+                width,
+                height,
+                &path,
+                &control,
+                &RecordingOptions::default(),
+                || {
+                    frame_count += 1;
+                    if frame_count == 3 {
+                        control.command("pause");
+                        pause.send(())?;
+                    } else if frame_count == 8 {
+                        control.command("stop");
+                    }
+                    Ok([220, 40, 25, 255].repeat((width * height) as usize))
+                },
+            )
         })?;
 
         let playback = gst::parse::launch(
@@ -419,6 +696,20 @@ mod tests {
         assert!((20..=65).contains(&pixels[1]));
         assert!(pixels[2] < 50);
         assert_eq!(pixels[3], 255);
+        let mut decoded_frames = 1;
+        while let Some(sample) = frames.try_pull_sample(gst::ClockTime::from_seconds(5)) {
+            let pts = sample
+                .buffer()
+                .and_then(|buffer| buffer.pts())
+                .context("Recorded frame has no timestamp")?;
+            assert!(
+                pts < gst::ClockTime::from_mseconds(750),
+                "Paused time reached the output: {pts}"
+            );
+            decoded_frames += 1;
+        }
+        assert!(frames.is_eos());
+        assert!(decoded_frames >= 6);
         Ok(())
     }
 }

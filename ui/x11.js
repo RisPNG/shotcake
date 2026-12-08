@@ -1,33 +1,35 @@
 import Gdk from 'gi://Gdk?version=4.0';
+import 'gi://GdkX11?version=4.0';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Gtk from 'gi://Gtk?version=4.0';
+import Pango from 'gi://Pango';
 
 Gdk.set_allowed_backends('x11');
 
 const executable = GLib.getenv('SHOTCAKE_BIN') ?? 'shotcake';
 const application = new Gtk.Application({application_id: 'com.rispeng.Shotcake.X11'});
 const decoder = new TextDecoder();
+const encoder = new TextEncoder();
+Gio._promisify(Gdk.Clipboard.prototype, 'store_async', 'store_finish');
 Gio._promisify(Gio.InputStream.prototype, 'read_bytes_async', 'read_bytes_finish');
 Gio._promisify(Gio.Subprocess.prototype, 'wait_async', 'wait_finish');
 
 let selector;
+let toolbar;
 let layout;
 let region;
+let outline;
 let job;
 let picking = false;
-
-const captureModes = [
-    {label: 'Screenshot', argument: 'shot'},
-    {label: 'Record', argument: 'record'},
-];
+let clipboardHold;
 
 const captureTargets = [
-    {label: 'Window', argument: 'window'},
-    {label: 'Region', argument: 'region'},
-    {label: 'Monitor', argument: 'monitor'},
-    {label: 'All Displays', argument: 'all'},
+    {label: 'Selection', icon: 'edit-select-all-symbolic', argument: 'region'},
+    {label: 'Screen', icon: 'video-display-symbolic', argument: 'monitor'},
+    {label: 'Window', icon: 'focus-windows-symbolic', argument: 'window'},
+    {label: 'All Displays', icon: 'view-grid-symbolic', argument: 'all'},
 ];
 
 function runCommand(args) {
@@ -48,39 +50,65 @@ function showError(error) {
     );
 }
 
-function copyResult(path, recording) {
+async function copyResult(path, recording) {
     const clipboard = Gdk.Display.get_default().get_clipboard();
     const file = Gio.File.new_for_path(path);
-    if (!recording) {
+    let provider;
+    if (recording) {
+        const files = new GObject.Value();
+        files.init(Gdk.FileList.$gtype);
+        files.set_boxed(Gdk.FileList.new_from_array([file]));
+        provider = Gdk.ContentProvider.new_union([
+            Gdk.ContentProvider.new_for_value(files),
+            Gdk.ContentProvider.new_for_bytes(
+                'text/uri-list',
+                GLib.Bytes.new(encoder.encode(file.get_uri() + '\r\n')),
+            ),
+            Gdk.ContentProvider.new_for_bytes(
+                'x-special/gnome-copied-files',
+                GLib.Bytes.new(encoder.encode('copy\n' + file.get_uri())),
+            ),
+            Gdk.ContentProvider.new_for_bytes(
+                'application/x-kde-cutselection',
+                GLib.Bytes.new(encoder.encode('0')),
+            ),
+        ]);
+    } else {
         const image = new GObject.Value();
         image.init(Gdk.Texture.$gtype);
         image.set_object(Gdk.Texture.new_from_file(file));
-        if (!clipboard.set_content(Gdk.ContentProvider.new_for_value(image)))
-            throw new Error('The X11 clipboard rejected the image.');
-        return;
+        provider = Gdk.ContentProvider.new_for_value(image);
     }
-
-    const files = new GObject.Value();
-    files.init(Gdk.FileList.$gtype);
-    files.set_boxed(Gdk.FileList.new_from_array([file]));
-    const encoding = new TextEncoder();
-    const provider = Gdk.ContentProvider.new_union([
-        Gdk.ContentProvider.new_for_value(files),
-        Gdk.ContentProvider.new_for_bytes(
-            'text/uri-list',
-            GLib.Bytes.new(encoding.encode(file.get_uri() + '\r\n')),
-        ),
-        Gdk.ContentProvider.new_for_bytes(
-            'x-special/gnome-copied-files',
-            GLib.Bytes.new(encoding.encode('copy\n' + file.get_uri())),
-        ),
-        Gdk.ContentProvider.new_for_bytes(
-            'application/x-kde-cutselection',
-            GLib.Bytes.new(encoding.encode('0')),
-        ),
-    ]);
     if (!clipboard.set_content(provider))
-        throw new Error('The X11 clipboard rejected the file.');
+        throw new Error('The X11 clipboard rejected the capture.');
+
+    const cancellable = new Gio.Cancellable();
+    const deadline = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 2000, () => {
+        cancellable.cancel();
+        return GLib.SOURCE_REMOVE;
+    });
+    try {
+        await clipboard.store_async(GLib.PRIORITY_DEFAULT, cancellable);
+        if (clipboardHold) {
+            clipboard.disconnect(clipboardHold);
+            clipboardHold = null;
+            application.release();
+        }
+    } catch {
+        if (!clipboardHold && clipboard.is_local()) {
+            application.hold();
+            clipboardHold = clipboard.connect('changed', () => {
+                if (!clipboard.is_local()) {
+                    clipboard.disconnect(clipboardHold);
+                    clipboardHold = null;
+                    application.release();
+                }
+            });
+        }
+    } finally {
+        if (!cancellable.is_cancelled())
+            GLib.source_remove(deadline);
+    }
 }
 
 async function captureOutput(stream) {
@@ -115,11 +143,62 @@ function notifySaved(path, recording) {
     );
 }
 
+function placeOverlay(window, edge, monitor) {
+    window.connect('realize', () => {
+        const surface = window.get_surface();
+        let placementPending = false;
+        const schedulePlacement = () => {
+            if (placementPending)
+                return;
+            placementPending = true;
+            GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                placementPending = false;
+                if (window.get_mapped()) {
+                    try {
+                        surface.get_display().sync();
+                        runCommand(['x11-place', String(surface.get_xid()), edge, monitor]);
+                    } catch (error) {
+                        showError(error);
+                    }
+                }
+                return GLib.SOURCE_REMOVE;
+            });
+        };
+        window.connect('map', schedulePlacement);
+        surface.connect('layout', schedulePlacement);
+    });
+}
+
+function showRegionOutline(window, recording = false) {
+    const selected = window && selector.target === 'region' ? region : null;
+    if (outline && outline.region === selected && outline.recording === recording)
+        return;
+    if (outline) {
+        outline.process.get_stdin_pipe().close(null);
+        outline = null;
+    }
+    if (!selected)
+        return;
+
+    const style = window.get_style_context();
+    const [found, color] = style.lookup_color(recording ? 'error_color' : 'accent_color');
+    const {red, green, blue} = found ? color : style.get_color();
+    const channels = [red, green, blue].map(value => Math.round(value * 65535));
+    const {x, y, width, height} = selected;
+    const process = Gio.Subprocess.new(
+        [executable, 'x11-outline', ...[x, y, width, height, ...channels].map(String)],
+        Gio.SubprocessFlags.STDIN_PIPE,
+    );
+    outline = {process, region: selected, recording};
+}
+
 function startCapture() {
-    const mode = captureModes[selector.mode.selected];
-    const target = captureTargets[selector.target.selected];
-    const args = ['capture-x11', mode.argument, target.argument];
-    switch (target.argument) {
+    if (job || picking || !selector.confirm.sensitive)
+        return;
+
+    const recording = selector.record.active;
+    const args = ['capture-x11', recording ? 'record' : 'shot', selector.target];
+    switch (selector.target) {
     case 'window':
         args.push(String(layout.windows[selector.windows.selected].id));
         break;
@@ -130,44 +209,90 @@ function startCapture() {
         args.push(layout.monitors[selector.monitors.selected].id);
         break;
     }
+    if (selector.cursor.active)
+        args.push('--cursor');
+    if (recording && toolbar.inputDevice)
+        args.push(`--mic${toolbar.mic.active ? '' : '-muted'}=${toolbar.inputDevice}`);
+    if (recording && toolbar.system.sensitive)
+        args.push(toolbar.system.active ? '--system-audio' : '--system-muted');
 
-    const recording = mode.argument === 'record';
-    job = {process: null, recording, stopping: false};
+    application.hold();
+    job = {process: null, recording, elapsed: 0, started: null, finishing: false};
     selector.window.hide();
+    toolbar?.window.hide();
+    showRegionOutline();
     Gdk.Display.get_default().sync();
     GLib.timeout_add(GLib.PRIORITY_DEFAULT, 70, () => {
-        try {
-            let flags = Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE;
-            if (recording)
-                flags |= Gio.SubprocessFlags.STDIN_PIPE;
-            const process = Gio.Subprocess.new([executable, ...args], flags);
-            job.process = process;
-            Promise.all([
-                process.wait_async(null),
-                captureOutput(process.get_stdout_pipe()),
-                captureOutput(process.get_stderr_pipe()),
-            ]).then(([, path, stderr]) => {
-                if (!process.get_successful())
-                    throw new Error(stderr || 'The capture failed.');
-                try {
-                    copyResult(path, recording);
-                } catch (error) {
-                    throw new Error(`Saved to ${path}\nCould not copy to the clipboard. ${error.message}`);
-                }
-                notifySaved(path, recording);
-            }).catch(showError).finally(() => job = null);
-        } catch (error) {
-            job = null;
-            showError(error);
-        }
+        void capture(args, recording);
         return GLib.SOURCE_REMOVE;
     });
 }
 
+async function capture(args, recording) {
+    let path;
+    try {
+        let flags = Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE;
+        if (recording)
+            flags |= Gio.SubprocessFlags.STDIN_PIPE;
+        const process = Gio.Subprocess.new([executable, ...args], flags);
+        job.process = process;
+        if (recording) {
+            job.started = GLib.get_monotonic_time();
+            toolbar.refresh();
+            toolbar.window.present();
+            showRegionOutline(toolbar.window, true);
+        }
+
+        const [, output, stderr] = await Promise.all([
+            process.wait_async(null),
+            captureOutput(process.get_stdout_pipe()),
+            captureOutput(process.get_stderr_pipe()),
+        ]);
+        if (!process.get_successful())
+            throw new Error(stderr || 'The capture failed.');
+        path = output;
+        showRegionOutline();
+        if (path) {
+            await copyResult(path, recording);
+            notifySaved(path, recording);
+        }
+    } catch (error) {
+        if (!path)
+            selector.window.present();
+        showError(path ? new Error(`Saved to ${path}\nCould not copy to the clipboard. ${error.message}`) : error);
+    } finally {
+        job = null;
+        if (selector.window.visible)
+            updateSelector();
+        else {
+            toolbar?.window.destroy();
+            toolbar = null;
+            selector.window.destroy();
+            selector = null;
+        }
+        application.release();
+    }
+}
+
+function recordingCommand(command) {
+    if (!job?.process || job.finishing)
+        return false;
+    try {
+        job.process.get_stdin_pipe().write_all(encoder.encode(command + '\n'), null);
+        return true;
+    } catch (error) {
+        showError(error);
+        return false;
+    }
+}
+
 function pickRegion() {
     selector.window.hide();
+    toolbar?.window.hide();
+    showRegionOutline();
     Gdk.Display.get_default().sync();
     picking = true;
+    application.hold();
     try {
         const process = Gio.Subprocess.new(
             [executable, 'x11-pick-region'],
@@ -180,35 +305,44 @@ function pickRegion() {
                 const [, stdout, stderr] = child.communicate_utf8_finish(result);
                 if (!child.get_successful())
                     throw new Error(stderr.trim());
-                region = JSON.parse(stdout);
-                updateSelector();
+                region = JSON.parse(stdout) ?? region;
             } catch (error) {
                 showError(error);
+            } finally {
+                updateSelector();
+                application.release();
             }
         });
     } catch (error) {
         picking = false;
         selector.window.present();
+        updateSelector();
+        application.release();
         showError(error);
     }
 }
 
 function updateSelector() {
-    const target = captureTargets[selector.target.selected].argument;
-    const recording = captureModes[selector.mode.selected].argument === 'record';
-    selector.windows.visible = target === 'window' && layout.windows.length > 0;
-    selector.monitors.visible = target === 'monitor';
-    selector.regionButton.visible = target === 'region';
-    selector.regionButton.label = region
-        ? `Select Again (${region.width} x ${region.height})`
-        : 'Select Region';
-    selector.confirm.label = recording ? 'Start Recording' : 'Take Screenshot';
-    selector.confirm.sensitive = (target !== 'region' || region !== null)
-        && (target !== 'window' || layout.windows.length > 0);
-    selector.hint.label = target === 'window' && !layout.windows.length
-        ? 'No capturable windows.'
-        : recording ? 'Press Print Screen again to stop.' : '';
-    selector.hint.visible = selector.hint.label !== '';
+    const {target, record, windows, monitors, regionButton, confirm, hint} = selector;
+    windows.visible = target === 'window' && layout.windows.length > 0;
+    monitors.visible = target === 'monitor' && layout.monitors.length > 1;
+    regionButton.visible = target === 'region';
+    regionButton.label = `Select Region (${region.width} × ${region.height})`;
+    confirm.icon_name = record.active ? 'media-record-symbolic' : 'camera-photo-symbolic';
+    confirm.tooltip_text = record.active ? 'Start Recording' : 'Take Screenshot';
+    confirm.update_property([Gtk.AccessibleProperty.LABEL], [confirm.tooltip_text]);
+    confirm.sensitive = target !== 'window' || layout.windows.length > 0;
+    hint.visible = target === 'window' && !layout.windows.length;
+    showRegionOutline(selector.window);
+
+    if (record.active) {
+        toolbar ??= makeRecordingToolbar();
+        toolbar.refresh();
+        if (!toolbar.window.visible)
+            toolbar.window.present();
+    } else {
+        toolbar?.window.hide();
+    }
 }
 
 function makeSelector() {
@@ -216,111 +350,331 @@ function makeSelector() {
         application,
         title: 'Shotcake',
         icon_name: 'com.rispeng.Shotcake',
+        decorated: false,
         resizable: false,
-        hide_on_close: true,
-        default_width: 360,
     });
+    placeOverlay(window, 'bottom', layout.active_monitor);
+
     const panel = new Gtk.Box({
         orientation: Gtk.Orientation.VERTICAL,
         spacing: 12,
-        margin_top: 16,
-        margin_bottom: 16,
-        margin_start: 16,
-        margin_end: 16,
+        margin_top: 12,
+        margin_bottom: 12,
+        margin_start: 14,
+        margin_end: 14,
     });
-    const mode = Gtk.DropDown.new_from_strings(captureModes.map(item => item.label));
-    const target = Gtk.DropDown.new_from_strings(captureTargets.map(item => item.label));
-    target.selected = 1;
-    mode.update_property([Gtk.AccessibleProperty.LABEL], ['Capture type']);
-    target.update_property([Gtk.AccessibleProperty.LABEL], ['Capture target']);
-    const windows = new Gtk.DropDown({enable_search: true});
-    windows.update_property([Gtk.AccessibleProperty.LABEL], ['Window']);
-    const monitors = new Gtk.DropDown();
-    monitors.update_property([Gtk.AccessibleProperty.LABEL], ['Monitor']);
-    const regionButton = new Gtk.Button({label: 'Select Region'});
-    const hint = new Gtk.Label({wrap: true, xalign: 0});
-    hint.add_css_class('dim-label');
+    const header = new Gtk.CenterBox();
+    const title = new Gtk.Label({label: 'Shotcake'});
+    title.add_css_class('heading');
+    header.set_center_widget(title);
+    const cancel = new Gtk.Button({icon_name: 'window-close-symbolic', tooltip_text: 'Close'});
+    cancel.add_css_class('flat');
+    cancel.connect('clicked', () => window.close());
+    header.set_end_widget(cancel);
+    panel.append(header);
 
-    const controls = new Gtk.Box({orientation: Gtk.Orientation.HORIZONTAL, spacing: 8});
-    mode.hexpand = true;
-    target.hexpand = true;
-    controls.append(mode);
-    controls.append(target);
-    panel.append(controls);
+    const targets = new Gtk.Box({orientation: Gtk.Orientation.HORIZONTAL, homogeneous: true});
+    targets.add_css_class('linked');
+    let first;
+    for (const {label, icon, argument} of captureTargets) {
+        const button = new Gtk.ToggleButton({active: argument === 'region'});
+        if (first)
+            button.set_group(first);
+        else
+            first = button;
+        const content = new Gtk.Box({
+            orientation: Gtk.Orientation.VERTICAL,
+            spacing: 4,
+            margin_top: 6,
+            margin_bottom: 6,
+        });
+        const image = new Gtk.Image({icon_name: icon, pixel_size: 24});
+        content.append(image);
+        content.append(new Gtk.Label({label}));
+        button.set_child(content);
+        button.update_property([Gtk.AccessibleProperty.LABEL], [label]);
+        button.connect('toggled', () => {
+            if (button.active) {
+                selector.target = argument;
+                updateSelector();
+            }
+        });
+        targets.append(button);
+    }
+    panel.append(targets);
+
+    const windows = new Gtk.DropDown({
+        enable_search: true,
+        model: Gtk.StringList.new(layout.windows.map(item => item.title)),
+    });
+    const windowLabel = new Gtk.SignalListItemFactory();
+    windowLabel.connect('setup', (_, item) => item.set_child(new Gtk.Label({
+        xalign: 0,
+        ellipsize: Pango.EllipsizeMode.END,
+        max_width_chars: 46,
+    })));
+    windowLabel.connect('bind', (_, item) => item.get_child().label = item.get_item().get_string());
+    windows.set_factory(windowLabel);
+    windows.update_property([Gtk.AccessibleProperty.LABEL], ['Window']);
+    const monitors = Gtk.DropDown.new_from_strings(layout.monitors.map(
+        monitor => `${monitor.id} (${monitor.rect.width} × ${monitor.rect.height})`,
+    ));
+    monitors.selected = layout.monitors.findIndex(monitor => monitor.id === layout.active_monitor);
+    monitors.update_property([Gtk.AccessibleProperty.LABEL], ['Screen']);
+    const regionButton = new Gtk.Button({label: 'Select Region'});
+    regionButton.connect('clicked', pickRegion);
+    const hint = new Gtk.Label({label: 'No capturable windows.'});
+    hint.add_css_class('dim-label');
     panel.append(windows);
     panel.append(monitors);
     panel.append(regionButton);
     panel.append(hint);
 
-    const actions = new Gtk.Box({
-        orientation: Gtk.Orientation.HORIZONTAL,
-        spacing: 8,
-        halign: Gtk.Align.END,
+    const actions = new Gtk.CenterBox();
+    const modes = new Gtk.Box({orientation: Gtk.Orientation.HORIZONTAL});
+    modes.add_css_class('linked');
+    const screenshot = new Gtk.ToggleButton({
+        icon_name: 'camera-photo-symbolic',
+        tooltip_text: 'Screenshot mode',
+        active: true,
     });
+    const record = new Gtk.ToggleButton({
+        icon_name: 'camera-video-symbolic',
+        tooltip_text: 'Recording mode',
+    });
+    record.set_group(screenshot);
+    record.connect('toggled', updateSelector);
+    modes.append(screenshot);
+    modes.append(record);
+    actions.set_start_widget(modes);
+
+    const confirm = new Gtk.Button({width_request: 48, height_request: 48});
+    confirm.add_css_class('circular');
+    confirm.add_css_class('suggested-action');
+    confirm.connect('clicked', startCapture);
+    actions.set_center_widget(confirm);
+
+    const tools = new Gtk.Box({orientation: Gtk.Orientation.HORIZONTAL, spacing: 4});
+    const cursor = new Gtk.ToggleButton({icon_name: 'input-mouse-symbolic', tooltip_text: 'Include pointer'});
     const settings = new Gtk.Button({icon_name: 'emblem-system-symbolic', tooltip_text: 'Settings'});
     settings.connect('clicked', () => {
         try {
             Gio.Subprocess.new([executable, 'settings'], Gio.SubprocessFlags.NONE);
+            window.close();
         } catch (error) {
             showError(error);
         }
     });
-    const cancel = new Gtk.Button({label: 'Cancel'});
-    const confirm = new Gtk.Button({label: 'Take Screenshot'});
-    confirm.add_css_class('suggested-action');
-    actions.append(settings);
-    actions.append(cancel);
-    actions.append(confirm);
+    tools.append(cursor);
+    tools.append(settings);
+    actions.set_end_widget(tools);
     panel.append(actions);
+
     window.set_child(panel);
     window.set_default_widget(confirm);
-
-    mode.connect('notify::selected', updateSelector);
-    target.connect('notify::selected', updateSelector);
-    regionButton.connect('clicked', pickRegion);
-    cancel.connect('clicked', () => window.hide());
-    confirm.connect('clicked', startCapture);
+    window.connect('close-request', () => {
+        showRegionOutline();
+        toolbar?.window.destroy();
+        toolbar = null;
+        selector = null;
+        return false;
+    });
     const keys = new Gtk.EventControllerKey();
     keys.connect('key-pressed', (_controller, key) => {
         if (key !== Gdk.KEY_Escape)
             return false;
-        window.hide();
+        window.close();
         return true;
     });
     window.add_controller(keys);
-    return {window, mode, target, windows, monitors, regionButton, hint, confirm};
+    return {window, screenshot, record, target: 'region', windows, monitors, regionButton, hint, confirm, cursor};
 }
 
-application.connect('startup', () => application.hold());
+function makeRecordingToolbar() {
+    let audio;
+    try {
+        audio = JSON.parse(runCommand(['audio-sources']));
+    } catch (error) {
+        showError(error);
+        audio = {inputs: [], system: false};
+    }
+
+    const window = new Gtk.ApplicationWindow({
+        application,
+        title: 'Shotcake Recording',
+        icon_name: 'com.rispeng.Shotcake',
+        decorated: false,
+        resizable: false,
+    });
+    placeOverlay(window, 'top', layout.active_monitor);
+    const controls = new Gtk.Box({
+        orientation: Gtk.Orientation.HORIZONTAL,
+        spacing: 6,
+        margin_top: 5,
+        margin_bottom: 5,
+        margin_start: 7,
+        margin_end: 7,
+    });
+    const start = new Gtk.Button({label: 'Start', tooltip_text: 'Start Recording'});
+    start.add_css_class('suggested-action');
+    start.connect('clicked', startCapture);
+
+    const pause = new Gtk.Button({tooltip_text: 'Pause Recording'});
+    pause.connect('clicked', () => {
+        const pausing = job.started !== null;
+        if (!recordingCommand(pausing ? 'pause' : 'resume'))
+            return;
+        const now = GLib.get_monotonic_time();
+        if (pausing)
+            job.elapsed += now - job.started;
+        job.started = pausing ? null : now;
+        refresh();
+    });
+
+    const stop = new Gtk.Button({icon_name: 'media-playback-stop-symbolic', tooltip_text: 'Stop and Save'});
+    stop.add_css_class('destructive-action');
+    stop.connect('clicked', () => {
+        if (recordingCommand('stop')) {
+            job.finishing = true;
+            if (job.started !== null)
+                job.elapsed += GLib.get_monotonic_time() - job.started;
+            job.started = null;
+            refresh();
+        }
+    });
+    const elapsed = new Gtk.Label({label: '00:00:00', width_chars: 8});
+    elapsed.add_css_class('monospace');
+
+    const micControls = new Gtk.Box({orientation: Gtk.Orientation.HORIZONTAL});
+    micControls.add_css_class('linked');
+    const mic = new Gtk.ToggleButton({sensitive: audio.inputs.length > 0});
+    const sources = new Gio.Menu();
+    sources.append('Mute', "win.input('')");
+    for (const input of audio.inputs) {
+        const item = Gio.MenuItem.new(input.label, null);
+        item.set_action_and_target_value('win.input', new GLib.Variant('s', input.id));
+        sources.append_item(item);
+    }
+    const selection = Gio.SimpleAction.new_stateful('input', new GLib.VariantType('s'), new GLib.Variant('s', ''));
+    const state = {window, mic, inputDevice: audio.inputs[0]?.id};
+    selection.connect('activate', (_, value) => {
+        const device = value.get_string()[0];
+        if (device)
+            state.inputDevice = device;
+        mic.active = Boolean(device);
+        selection.set_state(value);
+    });
+    window.add_action(selection);
+    const microphoneMenu = new Gtk.MenuButton({menu_model: sources, tooltip_text: 'Microphone Input'});
+    microphoneMenu.sensitive = mic.sensitive;
+    mic.connect('toggled', () => {
+        selection.set_state(new GLib.Variant('s', mic.active ? state.inputDevice : ''));
+        recordingCommand(mic.active ? 'mic on' : 'mic off');
+        refresh();
+    });
+    micControls.append(mic);
+    micControls.append(microphoneMenu);
+
+    const system = new Gtk.ToggleButton({sensitive: audio.system});
+    system.connect('toggled', () => {
+        recordingCommand(system.active ? 'system on' : 'system off');
+        refresh();
+    });
+    state.system = system;
+
+    const cancel = new Gtk.Button();
+    cancel.connect('clicked', () => {
+        if (!job) {
+            selector.screenshot.active = true;
+        } else if (recordingCommand('discard')) {
+            job.finishing = true;
+            showRegionOutline();
+            window.hide();
+        }
+    });
+
+    let timer;
+    window.connect('map', () => {
+        timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 200, () => {
+            refresh();
+            return GLib.SOURCE_CONTINUE;
+        });
+    });
+    window.connect('unmap', () => {
+        GLib.source_remove(timer);
+        timer = null;
+    });
+    window.connect('close-request', () => {
+        if (job)
+            stop.emit('clicked');
+        else
+            selector.screenshot.active = true;
+        return true;
+    });
+
+    controls.append(start);
+    controls.append(pause);
+    controls.append(stop);
+    controls.append(elapsed);
+    controls.append(micControls);
+    controls.append(system);
+    controls.append(new Gtk.Separator({orientation: Gtk.Orientation.VERTICAL}));
+    controls.append(cancel);
+    window.set_child(controls);
+
+    function refresh() {
+        const active = Boolean(job?.process);
+        const finishing = Boolean(job?.finishing);
+        const running = active && job.started !== null;
+        const microseconds = active ? job.elapsed + (running ? GLib.get_monotonic_time() - job.started : 0) : 0;
+        const seconds = Math.floor(microseconds / 1000000);
+        elapsed.label = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
+            .map(value => String(value).padStart(2, '0')).join(':');
+        start.visible = !active;
+        start.sensitive = selector.confirm.sensitive;
+        pause.visible = active;
+        pause.sensitive = !finishing;
+        pause.icon_name = running ? 'media-playback-pause-symbolic' : 'media-playback-start-symbolic';
+        pause.tooltip_text = running ? 'Pause Recording' : 'Resume Recording';
+        stop.visible = active;
+        stop.sensitive = !finishing;
+        microphoneMenu.visible = !active;
+        mic.sensitive = audio.inputs.length > 0 && !finishing;
+        mic.icon_name = mic.active ? 'audio-input-microphone-symbolic' : 'microphone-disabled-symbolic';
+        mic.tooltip_text = mic.active ? 'Mute Microphone' : 'Unmute Microphone';
+        system.icon_name = system.active ? 'audio-volume-high-symbolic' : 'audio-volume-muted-symbolic';
+        system.sensitive = audio.system && !finishing;
+        system.tooltip_text = system.active ? 'Mute System Audio' : 'Unmute System Audio';
+        cancel.icon_name = active ? 'user-trash-symbolic' : 'window-close-symbolic';
+        cancel.sensitive = !finishing;
+        cancel.tooltip_text = active ? 'Discard Recording' : 'Cancel Recording';
+    }
+    state.refresh = refresh;
+    return state;
+}
+
 application.connect('activate', () => {
     if (job) {
-        if (job.recording && job.process && !job.stopping) {
-            job.stopping = true;
-            const control = job.process.get_stdin_pipe();
-            try {
-                control.write_all(new Uint8Array([10]), null);
-                control.close(null);
-            } catch (error) {
-                showError(error);
-            }
-        }
+        if (job.recording && job.process && !job.finishing)
+            toolbar.window.present();
         return;
     }
     if (picking)
         return;
-    if (selector?.window.visible) {
+    if (selector) {
         selector.window.present();
         return;
     }
-
     try {
         layout = JSON.parse(runCommand(['x11-layout']));
-        region = null;
-        selector ??= makeSelector();
-        selector.windows.model = Gtk.StringList.new(layout.windows.map(window => window.title));
-        selector.monitors.model = Gtk.StringList.new(layout.monitors.map(
-            monitor => `${monitor.id} (${monitor.rect.width} x ${monitor.rect.height})`,
-        ));
+        const {rect} = layout.monitors.find(monitor => monitor.id === layout.active_monitor);
+        region = {
+            x: rect.x + Math.floor(rect.width / 4),
+            y: rect.y + Math.floor(rect.height / 4),
+            width: Math.floor(rect.width / 2),
+            height: Math.floor(rect.height / 2),
+        };
+        selector = makeSelector();
         updateSelector();
         selector.window.present();
     } catch (error) {

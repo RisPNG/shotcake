@@ -19,19 +19,28 @@ export class Capture {
     child = null;
     stopping = false;
 
-    async stop() {
+    commands = Promise.resolve();
+    discarded = false;
+
+    send(command) {
+        const child = this.child;
+        if (!child)
+            return;
+        const bytes = new TextEncoder().encode(`${command}\n`);
+        this.commands = this.commands.then(() =>
+            child.get_stdin_pipe().write_all_async(bytes, GLib.PRIORITY_DEFAULT, null)
+        ).catch(error => {
+            if (!error.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.BROKEN_PIPE))
+                console.warn(error);
+        });
+    }
+
+    stop(discard = false) {
         if (this.stopping)
             return;
         this.stopping = true;
-
-        if (this.child) {
-            try {
-                await this.child.get_stdin_pipe().write_all_async(new Uint8Array([10]), GLib.PRIORITY_DEFAULT, null);
-            } catch (error) {
-                if (!error.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.BROKEN_PIPE))
-                    console.warn(error);
-            }
-        }
+        this.discarded = discard;
+        this.send(discard ? 'discard' : 'stop');
     }
 
     async run(target, onRecording) {
@@ -46,10 +55,10 @@ export class Capture {
         let sessionClosed = false;
 
         try {
-            const {record, rect, window, scale} = target;
+            const {record, rect, window, scale, cursor, toolbar} = target;
             const properties = {
                 'is-recording': new GLib.Variant('b', record),
-                'cursor-mode': new GLib.Variant('u', 0),
+                'cursor-mode': new GLib.Variant('u', cursor ? 1 : 0),
             };
             if (window)
                 properties['window-id'] = new GLib.Variant('t', window.get_id());
@@ -87,9 +96,13 @@ export class Capture {
             const height = Math.round(rect.height * scale);
             const flags = Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE |
                 (record ? Gio.SubprocessFlags.STDIN_PIPE : Gio.SubprocessFlags.NONE);
-            const child = Gio.Subprocess.new(
-                ['shotcake', 'capture-pipewire', record ? 'record' : 'shot',
-                    String(width), String(height), `${node}:0:0:${width}:${height}`], flags);
+            const args = ['shotcake', 'capture-pipewire', record ? 'record' : 'shot',
+                String(width), String(height), `${node}:0:0:${width}:${height}`];
+            if (toolbar?.mic)
+                args.push(`${toolbar.micMuted ? '--mic-muted=' : '--mic='}${toolbar.mic}`);
+            if (toolbar?.system)
+                args.push(toolbar.systemMuted ? '--system-muted' : '--system-audio');
+            const child = Gio.Subprocess.new(args, flags);
             if (record) {
                 this.child = child;
                 onRecording();
@@ -118,6 +131,9 @@ export class Capture {
             const decoder = new TextDecoder();
             if (!child.get_successful())
                 throw new Error(decoder.decode(stderr.steal_as_bytes().toArray()).trim() || 'The recorder exited before saving a file.');
+
+            if (this.discarded)
+                return null;
 
             const path = decoder.decode(stdout.steal_as_bytes().toArray()).trim();
             if (!GLib.path_is_absolute(path))

@@ -25,3 +25,29 @@
   border: 1px solid black;
   border-radius: 12px;
 }
+
+.shotcake-recording-controls {
+  margin-top: 10px;
+  padding: 6px;
+  spacing: 6px;
+}
+
+.shotcake-recording-timer {
+  padding: 0 8px;
+  font-feature-settings: "tnum";
+}
+
+.shotcake-audio-sources {
+  margin-top: 4px;
+  padding: 6px;
+  max-width: 400px;
+  max-height: 300px;
+}
+
+.shotcake-audio-sources .button {
+  text-align: left;
+}
+
+.shotcake-recording-border {
+  border: 2px solid -st-accent-color;
+}

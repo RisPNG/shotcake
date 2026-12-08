@@ -8,24 +8,22 @@ use serde::Serialize;
 use x11rb::connection::Connection;
 use x11rb::image::{BitsPerPixel, Image, ImageOrder, PixelLayout};
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask, GrabMode,
-    GrabStatus, ImageFormat, MapState, ModMask, Visualid, Window, WindowClass,
+    Atom, AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux,
+    EventMask, GrabMode, GrabStatus, Gravity, ImageFormat, MapState, StackMode, Visualid, Window,
+    WindowClass,
 };
-use x11rb::protocol::{Event, composite, randr, shm};
+use x11rb::protocol::{Event, composite, randr, shape, shm, xfixes};
 use x11rb::rust_connection::RustConnection;
 use x11rb::{COPY_DEPTH_FROM_PARENT, CURRENT_TIME};
 
 use crate::capture::{Frame, Rect, Target};
 
-const PRINT: u32 = 0xff61;
 const ESCAPE: u32 = 0xff1b;
-const CAPS_LOCK: u32 = 0xffe5;
-const NUM_LOCK: u32 = 0xff7f;
-const SCROLL_LOCK: u32 = 0xff14;
 
 #[derive(Serialize)]
 pub struct Layout {
     bounds: Rect,
+    active_monitor: String,
     monitors: Vec<Monitor>,
     windows: Vec<DesktopWindow>,
 }
@@ -56,14 +54,9 @@ impl Desktop {
     pub fn layout(&self) -> Result<Layout> {
         let connection = &self.connection;
         let root = connection.setup().roots[self.screen].root;
-        let geometry = connection.get_geometry(root)?.reply()?;
-        let bounds = Rect {
-            x: 0,
-            y: 0,
-            width: u32::from(geometry.width),
-            height: u32::from(geometry.height),
-        };
+        let bounds = self.display_bounds()?;
         let monitors = self.monitors(bounds)?;
+        let active_monitor = self.monitor_at_pointer(&monitors)?.id.clone();
         let mut windows = Vec::new();
 
         if let Ok(cookie) = composite::query_version(connection, 0, 4)
@@ -128,8 +121,187 @@ impl Desktop {
         }
         Ok(Layout {
             bounds,
+            active_monitor,
             monitors,
             windows,
+        })
+    }
+
+    pub fn place_window(&self, window: Window, monitor: Option<&str>, top: bool) -> Result<()> {
+        let connection = &self.connection;
+        let root = connection.setup().roots[self.screen].root;
+        let bounds = self.display_bounds()?;
+        let monitors = self.monitors(bounds)?;
+        let monitor = match monitor.and_then(|id| monitors.iter().find(|monitor| monitor.id == id))
+        {
+            Some(monitor) => monitor,
+            None => self.monitor_at_pointer(&monitors)?,
+        };
+        let geometry = connection.get_geometry(window)?.reply()?;
+        let available = monitor.rect;
+        let screen_top = available.y;
+        let screen_bottom = screen_top + available.height as i32;
+        let desktop = connection
+            .get_property(
+                false,
+                root,
+                atom(connection, b"_NET_CURRENT_DESKTOP")?,
+                AtomEnum::CARDINAL,
+                0,
+                1,
+            )?
+            .reply()?;
+        let workarea = connection
+            .get_property(
+                false,
+                root,
+                atom(connection, b"_NET_WORKAREA")?,
+                AtomEnum::CARDINAL,
+                desktop
+                    .value32()
+                    .and_then(|mut values| values.next())
+                    .unwrap_or(0)
+                    * 4,
+                4,
+            )?
+            .reply()?;
+        let (work_top, work_bottom) = workarea
+            .value32()
+            .and_then(|mut values| {
+                values.next()?;
+                let y = values.next()? as i32;
+                values.next()?;
+                let height = values.next()? as i32;
+                let top = y.max(screen_top);
+                let bottom = (y + height).min(screen_bottom);
+                (top < bottom).then_some((top, bottom))
+            })
+            .unwrap_or((screen_top, screen_bottom));
+        let x = available.x + (available.width as i32 - i32::from(geometry.width)).max(0) / 2;
+        let height = i32::from(geometry.height);
+        let margin = 16.min((work_bottom - work_top - height).max(0));
+        let y = if top {
+            work_top + margin
+        } else {
+            (work_bottom - height - margin).max(work_top)
+        };
+
+        let move_window = atom(connection, b"_NET_MOVERESIZE_WINDOW")?;
+        let wm_state = atom(connection, b"_NET_WM_STATE")?;
+        let supported = connection
+            .get_property(
+                false,
+                root,
+                atom(connection, b"_NET_SUPPORTED")?,
+                AtomEnum::ATOM,
+                0,
+                u32::MAX,
+            )?
+            .reply()?;
+        let supported: Vec<_> = supported.value32().into_iter().flatten().collect();
+        let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+        if supported.contains(&wm_state) {
+            let above = atom(connection, b"_NET_WM_STATE_ABOVE")?;
+            let skip_taskbar = atom(connection, b"_NET_WM_STATE_SKIP_TASKBAR")?;
+            connection
+                .send_event(
+                    false,
+                    root,
+                    mask,
+                    ClientMessageEvent::new(32, window, wm_state, [1, above, skip_taskbar, 1, 0]),
+                )?
+                .check()?;
+        }
+
+        if supported.contains(&move_window) {
+            let flags = u32::from(Gravity::STATIC) | (1 << 8) | (1 << 9) | (1 << 12);
+            connection
+                .send_event(
+                    false,
+                    root,
+                    mask,
+                    ClientMessageEvent::new(
+                        32,
+                        window,
+                        move_window,
+                        [flags, x as u32, y as u32, 0, 0],
+                    ),
+                )?
+                .check()?;
+        } else {
+            connection
+                .configure_window(
+                    window,
+                    &ConfigureWindowAux::new()
+                        .x(x)
+                        .y(y)
+                        .stack_mode(StackMode::ABOVE),
+                )?
+                .check()?;
+        }
+        Ok(())
+    }
+
+    pub fn outline_region(&self, rect: Rect, [red, green, blue]: [u16; 3]) -> Result<()> {
+        let connection = &self.connection;
+        let screen = &connection.setup().roots[self.screen];
+        let version = xfixes::query_version(connection, 2, 0)?.reply()?;
+        ensure!(
+            version.major_version >= 2,
+            "Selection outlines require XFixes 2"
+        );
+        let pixel = connection
+            .alloc_color(screen.default_colormap, red, green, blue)?
+            .reply()?
+            .pixel;
+        let empty = connection.generate_id()?;
+        xfixes::create_region(connection, empty, &[])?.check()?;
+
+        let line = 2;
+        let right = rect.x + i32::try_from(rect.width)?;
+        let bottom = rect.y + i32::try_from(rect.height)?;
+        let edges = [
+            (rect.x - line, rect.y - line, rect.width + 4, 2),
+            (rect.x - line, bottom, rect.width + 4, 2),
+            (rect.x - line, rect.y, 2, rect.height),
+            (right, rect.y, 2, rect.height),
+        ];
+        for (x, y, width, height) in edges {
+            let window = connection.generate_id()?;
+            connection
+                .create_window(
+                    COPY_DEPTH_FROM_PARENT,
+                    window,
+                    screen.root,
+                    i16::try_from(x)?,
+                    i16::try_from(y)?,
+                    u16::try_from(width)?,
+                    u16::try_from(height)?,
+                    0,
+                    WindowClass::INPUT_OUTPUT,
+                    screen.root_visual,
+                    &CreateWindowAux::new()
+                        .override_redirect(1)
+                        .background_pixel(pixel),
+                )?
+                .check()?;
+            xfixes::set_window_shape_region(connection, window, shape::SK::INPUT, 0, 0, empty)?
+                .check()?;
+            connection.map_window(window)?.check()?;
+        }
+        io::copy(&mut io::stdin().lock(), &mut io::sink())?;
+        Ok(())
+    }
+
+    fn display_bounds(&self) -> Result<Rect> {
+        let connection = &self.connection;
+        let root = connection.setup().roots[self.screen].root;
+        let geometry = connection.get_geometry(root)?.reply()?;
+        Ok(Rect {
+            x: 0,
+            y: 0,
+            width: u32::from(geometry.width),
+            height: u32::from(geometry.height),
         })
     }
 
@@ -163,16 +335,33 @@ impl Desktop {
         Ok(monitors)
     }
 
-    pub fn source(self, target: Target) -> Result<Source> {
+    fn monitor_at_pointer<'a>(&self, monitors: &'a [Monitor]) -> Result<&'a Monitor> {
+        let connection = &self.connection;
+        let root = connection.setup().roots[self.screen].root;
+        let pointer = connection.query_pointer(root)?.reply()?;
+        let x = i32::from(pointer.root_x);
+        let y = i32::from(pointer.root_y);
+        Ok(monitors
+            .iter()
+            .find(|monitor| {
+                let rect = monitor.rect;
+                x >= rect.x
+                    && y >= rect.y
+                    && x < rect.x + rect.width as i32
+                    && y < rect.y + rect.height as i32
+            })
+            .unwrap_or(&monitors[0]))
+    }
+
+    pub fn source(self, target: Target, include_cursor: bool) -> Result<Source> {
         let connection = &self.connection;
         let screen = &connection.setup().roots[self.screen];
-        let geometry = connection.get_geometry(screen.root)?.reply()?;
-        let bounds = Rect {
-            x: 0,
-            y: 0,
-            width: u32::from(geometry.width),
-            height: u32::from(geometry.height),
-        };
+        let bounds = self.display_bounds()?;
+        if include_cursor {
+            xfixes::query_version(connection, 1, 0)?
+                .reply()
+                .context("Including the cursor requires XFixes")?;
+        }
 
         let display_cover = if matches!(&target, Target::All | Target::Region(_)) {
             self.monitors(bounds)?
@@ -292,13 +481,14 @@ impl Desktop {
             visual,
             depth,
             window,
+            include_cursor,
             shared,
             gaps,
         })
     }
 
-    pub fn grab(self, target: Target) -> Result<Frame> {
-        self.source(target)?.frame()
+    pub fn grab(self, target: Target, include_cursor: bool) -> Result<Frame> {
+        self.source(target, include_cursor)?.frame()
     }
 }
 
@@ -309,6 +499,7 @@ pub struct Source {
     visual: Visualid,
     depth: u8,
     window: Option<Window>,
+    include_cursor: bool,
     shared: Option<SharedImage>,
     gaps: Vec<Range<usize>>,
 }
@@ -400,6 +591,36 @@ impl Source {
             pixels.len() == size,
             "The X11 frame has an unexpected stride"
         );
+        if self.include_cursor {
+            let root = connection.setup().roots[self.desktop.screen].root;
+            let cursor = xfixes::get_cursor_image(connection)?;
+            let (capture_x, capture_y) = if let Some(window) = self.window {
+                let origin = connection
+                    .translate_coordinates(window, root, 0, 0)?
+                    .reply()?;
+                (i32::from(origin.dst_x), i32::from(origin.dst_y))
+            } else {
+                (self.rect.x, self.rect.y)
+            };
+            let cursor = cursor.reply()?;
+            let cursor_x = i32::from(cursor.x) - i32::from(cursor.xhot) - capture_x;
+            let cursor_y = i32::from(cursor.y) - i32::from(cursor.yhot) - capture_y;
+            let right = (cursor_x + i32::from(cursor.width)).min(i32::from(width));
+            let bottom = (cursor_y + i32::from(cursor.height)).min(i32::from(height));
+            for y in cursor_y.max(0)..bottom {
+                for x in cursor_x.max(0)..right {
+                    let index = (y - cursor_y) as usize * usize::from(cursor.width)
+                        + (x - cursor_x) as usize;
+                    let [alpha, r, g, b] = cursor.cursor_image[index].to_be_bytes();
+                    let remaining = u16::from(255 - alpha);
+                    let index = (y as usize * usize::from(width) + x as usize) * 4;
+                    for (channel, overlay) in pixels[index..index + 3].iter_mut().zip([r, g, b]) {
+                        let background = (u16::from(*channel) * remaining + 127) / 255;
+                        *channel = overlay.saturating_add(background as u8);
+                    }
+                }
+            }
+        }
         for gap in &self.gaps {
             for pixel in pixels[gap.clone()].chunks_exact_mut(4) {
                 pixel.copy_from_slice(&[0, 0, 0, 255]);
@@ -488,82 +709,6 @@ impl Drop for SharedImage {
 
 fn atom(connection: &RustConnection, name: &[u8]) -> Result<Atom> {
     Ok(connection.intern_atom(false, name)?.reply()?.atom)
-}
-
-pub fn listen(mut activate: impl FnMut()) -> Result<()> {
-    let desktop = Desktop::connect()?;
-    let connection = &desktop.connection;
-    let setup = connection.setup();
-    let root = setup.roots[desktop.screen].root;
-    let key_map = connection
-        .get_keyboard_mapping(setup.min_keycode, setup.max_keycode - setup.min_keycode + 1)?
-        .reply()?;
-    let keys = key_map
-        .keysyms
-        .chunks_exact(usize::from(key_map.keysyms_per_keycode));
-    let print_key = keys
-        .clone()
-        .position(|row| row.contains(&PRINT))
-        .context("The X11 keymap has no Print Screen key")?;
-    let keycode = setup.min_keycode + u8::try_from(print_key)?;
-    let lock_keys: Vec<_> = keys
-        .enumerate()
-        .filter(|(_, row)| {
-            row.contains(&CAPS_LOCK) || row.contains(&NUM_LOCK) || row.contains(&SCROLL_LOCK)
-        })
-        .map(|(index, _)| setup.min_keycode + index as u8)
-        .collect();
-    let modifiers = connection.get_modifier_mapping()?.reply()?;
-    let mut locks = 0u16;
-    if !modifiers.keycodes.is_empty() {
-        for (modifier, codes) in modifiers
-            .keycodes
-            .chunks_exact(modifiers.keycodes.len() / 8)
-            .enumerate()
-        {
-            if codes.iter().any(|key| lock_keys.contains(key)) {
-                locks |= 1 << modifier;
-            }
-        }
-    }
-    let mut mask = locks;
-    loop {
-        connection
-            .grab_key(
-                false,
-                root,
-                ModMask::from(mask),
-                keycode,
-                GrabMode::ASYNC,
-                GrabMode::ASYNC,
-            )?
-            .check()
-            .context(
-                "Print Screen is already bound. Remove its old binding before starting Shotcake",
-            )?;
-        if mask == 0 {
-            break;
-        }
-        mask = (mask - 1) & locks;
-    }
-    let mut last_release = None;
-    let mut pressed = false;
-    loop {
-        match connection.wait_for_event()? {
-            Event::KeyPress(event) if event.detail == keycode => {
-                // Core X11 auto-repeat delivers a release and press with the same timestamp.
-                if !pressed && last_release != Some(event.time) {
-                    activate();
-                }
-                pressed = true;
-            }
-            Event::KeyRelease(event) if event.detail == keycode => {
-                last_release = Some(event.time);
-                pressed = false;
-            }
-            _ => {}
-        }
-    }
 }
 
 pub fn pick_region() -> Result<Option<Rect>> {

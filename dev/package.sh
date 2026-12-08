@@ -37,7 +37,6 @@ tar -czf "dist/shotcake-${version}-linux-${architecture}.tar.gz" -C "$prefix" bi
 )
 install -m644 "$stage/$uuid.shell-extension.zip" "dist/$uuid.shell-extension.zip"
 
-install -Dm644 packaging/com.rispeng.Shotcake.Hotkey.desktop "$stage/root/etc/xdg/autostart/com.rispeng.Shotcake.Hotkey.desktop"
 mkdir -p "$stage/root/DEBIAN"
 cat > "$stage/root/DEBIAN/control" <<CONTROL
 Package: shotcake
