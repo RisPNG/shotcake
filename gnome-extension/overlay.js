@@ -8,6 +8,11 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 import {RecordingToolbar} from './recording.js';
 
+Gio._promisify(Gio.Subprocess.prototype, 'communicate_utf8_async', 'communicate_utf8_finish');
+Gio._promisify(Gio.Subprocess.prototype, 'wait_check_async', 'wait_check_finish');
+
+let regionWrite = Promise.resolve();
+
 export class Selector {
     constructor(done) {
         this.done = done;
@@ -39,6 +44,7 @@ export class Selector {
             layout_manager: new Clutter.FixedLayout(),
             reactive: true,
             can_focus: true,
+            visible: false,
             width: global.stage.width,
             height: global.stage.height,
         });
@@ -214,8 +220,17 @@ export class Selector {
             if (event.type() === Clutter.EventType.MOTION)
                 return this.motion(event);
             if (event.type() === Clutter.EventType.BUTTON_RELEASE && event.get_button() === 1) {
+                const previous = this.drag.rect;
                 this.motion(event);
                 this.drag = null;
+                const {x, y, width, height} = this.region;
+                if ((x !== previous.x || y !== previous.y || width !== previous.width || height !== previous.height) &&
+                    this.displaysInRegion(this.region).length > 0) {
+                    regionWrite = regionWrite.then(() => {
+                        const command = ['shotcake', 'set-region', 'gnome', String(x), String(y), String(width), String(height)];
+                        return Gio.Subprocess.new(command, Gio.SubprocessFlags.NONE).wait_check_async(null);
+                    }).catch(error => console.warn(error));
+                }
                 return Clutter.EVENT_STOP;
             }
             return Clutter.EVENT_PROPAGATE;
@@ -230,7 +245,38 @@ export class Selector {
         backdrop.connect('button-press-event', (_actor, event) => this.press(event));
         backdrop.connect('motion-event', (_actor, event) => this.motion(event));
         this.monitorsSignal = Main.layoutManager.connect('monitors-changed', () => this.close());
+        this.open();
+    }
+
+    async open() {
+        try {
+            await regionWrite;
+            if (!this.root)
+                return;
+            const query = Gio.Subprocess.new(['shotcake', 'region', 'gnome'], Gio.SubprocessFlags.STDOUT_PIPE);
+            const [output] = await query.communicate_utf8_async(null, null);
+            const saved = query.get_successful() ? JSON.parse(output) : null;
+            if (saved) {
+                const {x, y, right, bottom} = this.bounds;
+                const left = Math.max(x, saved.x);
+                const top = Math.max(y, saved.y);
+                const rect = {
+                    x: left,
+                    y: top,
+                    width: Math.min(right, saved.x + saved.width) - left,
+                    height: Math.min(bottom, saved.y + saved.height) - top,
+                };
+                if (rect.width >= 2 && rect.height >= 2 && this.displaysInRegion(rect).length > 0)
+                    this.region = rect;
+            }
+        } catch (error) {
+            console.warn(error);
+        }
+
+        if (!this.root)
+            return;
         this.update();
+        this.root.show();
         this.grab = Main.pushModal(this.root);
         this.confirm.grab_key_focus();
     }
@@ -260,9 +306,7 @@ export class Selector {
         if (width < 2 || height < 2)
             return;
         const window = this.target === 'window' ? this.window : null;
-        const affected = this.monitors.filter(monitor =>
-            x < monitor.x + monitor.width && x + width > monitor.x &&
-            y < monitor.y + monitor.height && y + height > monitor.y);
+        const affected = this.displaysInRegion(rect);
         if (affected.length === 0)
             return;
         const scale = window ? global.display.get_monitor_scale(window.get_monitor()) :
@@ -276,6 +320,12 @@ export class Selector {
             toolbar: this.record ? this.toolbar : null,
             outline: this.record && this.target === 'region' ? rect : null,
         });
+    }
+
+    displaysInRegion({x, y, width, height}) {
+        return this.monitors.filter(monitor =>
+            x < monitor.x + monitor.width && x + width > monitor.x &&
+            y < monitor.y + monitor.height && y + height > monitor.y);
     }
 
     eligibleWindows() {

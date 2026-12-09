@@ -68,7 +68,18 @@ fn run() -> Result<()> {
             Ok(())
         }
         ["x11-pick-region"] => {
-            println!("{}", serde_json::to_string(&x11::pick_region()?)?);
+            let selection = x11::pick_region()?;
+            if let Some(rect) = selection
+                && let Err(error) = settings::set_region("x11", rect)
+            {
+                eprintln!("Could not remember the selection: {error:#}");
+            }
+            println!("{}", serde_json::to_string(&selection)?);
+            Ok(())
+        }
+        ["x11-window-rect", window] => {
+            let rect = x11::Desktop::connect()?.window_rect(window.parse()?)?;
+            println!("{}", serde_json::to_string(&rect)?);
             Ok(())
         }
         ["x11-outline", x, y, width, height, red, green, blue] => x11::Desktop::connect()?
@@ -101,6 +112,13 @@ fn run() -> Result<()> {
         }
         ["set-folder", mode, folder] => settings::set_folder(mode.parse()?, Path::new(folder)),
         ["reset-folder", mode] => settings::reset_folder(mode.parse()?),
+        ["region", platform @ ("x11" | "gnome")] => {
+            println!("{}", serde_json::to_string(&settings::region(platform)?)?);
+            Ok(())
+        }
+        ["set-region", platform @ ("x11" | "gnome"), coordinates @ ..] => {
+            settings::set_region(platform, coordinates.join(" ").parse()?)
+        }
         ["capture-x11", mode, target @ ..] if !target.is_empty() => {
             let mode = mode.parse()?;
             let (target, cursor, options) = capture_options(target)?;
@@ -150,6 +168,7 @@ fn open_gtk(script: &str) -> Result<()> {
         .arg("-m")
         .arg(&path)
         .env("SHOTCAKE_BIN", exe)
+        .env("SHOTCAKE_VERSION", env!("CARGO_PKG_VERSION"))
         .status()
         .with_context(|| format!("Could not start {}", path.display()))?;
     if !status.success() {

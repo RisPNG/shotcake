@@ -2,14 +2,35 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, anyhow, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct Rect {
     pub x: i32,
     pub y: i32,
     pub width: u32,
     pub height: u32,
+}
+
+impl std::str::FromStr for Rect {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        let coordinates: Vec<_> = value.split_ascii_whitespace().collect();
+        let [x, y, width, height] = coordinates.as_slice() else {
+            bail!("Region needs an origin, width, and height.");
+        };
+        let rect = Self {
+            x: x.parse()?,
+            y: y.parse()?,
+            width: width.parse()?,
+            height: height.parse()?,
+        };
+        if rect.width == 0 || rect.height == 0 {
+            bail!("Select a region with a nonzero width and height.");
+        }
+        Ok(rect)
+    }
 }
 
 #[derive(Debug)]
@@ -63,22 +84,7 @@ impl std::str::FromStr for Target {
             "all" if value.is_empty() => Ok(Self::All),
             "window" => Ok(Self::Window(value.parse()?)),
             "monitor" if !value.is_empty() => Ok(Self::Monitor(value.to_owned())),
-            "region" => {
-                let values: Vec<_> = value.split_ascii_whitespace().collect();
-                let [x, y, width, height] = values.as_slice() else {
-                    bail!("Region needs an origin, width, and height.");
-                };
-                let rect = Rect {
-                    x: x.parse()?,
-                    y: y.parse()?,
-                    width: width.parse()?,
-                    height: height.parse()?,
-                };
-                if rect.width == 0 || rect.height == 0 {
-                    bail!("Select a region with a nonzero width and height.");
-                }
-                Ok(Self::Region(rect))
-            }
+            "region" => Ok(Self::Region(value.parse()?)),
             _ => bail!("Choose window, region, monitor, or all."),
         }
     }

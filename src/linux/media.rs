@@ -496,6 +496,9 @@ impl CapturePipeline {
                     })?;
                 paused = now_paused;
                 next_frame = Instant::now();
+                if paused && matches!(frames, RecordingFrames::Rgba { .. }) {
+                    eprintln!("shotcake:paused");
+                }
             }
             if !paused {
                 match &mut frames {

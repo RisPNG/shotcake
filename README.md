@@ -19,15 +19,17 @@ Run `shotcake show` or open Shotcake from your application menu. To assign a sho
 The selector opens at the bottom of the monitor under your pointer. Choose **Screenshot** or **Record**, then pick a source.
 
 - **Window** captures the chosen window. If an isolated window is unavailable, choose Selection to capture the visible area.
-- **Selection** captures a rectangle you draw. It can span displays.
+- **Selection** captures a rectangle you draw. It can span displays. Shotcake remembers the last rectangle you drew.
 - **Screen** captures one display.
 - **All Displays** captures the entire desktop as one image or video.
 
 Use the cursor button to include the pointer and the cog to change the save folders. Press Escape to close the selector.
 
-In Record mode, use the top bar to choose your microphone, control system audio, and start recording. During recording, the bar shows elapsed time and lets you pause, resume, mute audio, stop and save, or discard the recording. Audio controls depend on the devices available in your session. On X11, the recording includes the bar if it overlaps the capture area.
+In Record mode, use the top bar to choose your microphone, control system audio, and start recording. During recording, the bar shows elapsed time and lets you pause, resume, mute audio, stop and save, or discard the recording. Audio controls depend on the devices available in your session.
 
-PNG screenshots go to your system's Pictures folder and WebM recordings go to Videos. You can also run `shotcake settings` to change either folder. Shotcake copies screenshots as images and recordings as files. Paste into an app that accepts the corresponding type. On X11 desktops without a clipboard manager, Shotcake holds the clipboard in the background until you copy something else.
+On X11, Shotcake hides the toolbar when it would overlap the recording. Run `shotcake show` or use the shortcut you assigned to pause and bring the controls back. Resuming hides the toolbar again.
+
+PNG screenshots go to your system's Pictures folder and WebM recordings go to Videos. You can also run `shotcake settings` to change either folder. Shotcake copies screenshots as images and recordings as files. To paste a recording in Trinity, open the destination folder in the file manager and press Ctrl+V. On X11, you can also paste the recording's path into a text field. On X11 desktops without a clipboard manager, Shotcake holds the clipboard in the background until you copy something else.
 
 The GNOME selector follows the active Shell theme. The X11 selector and settings use the active GTK theme, which can differ from the Trinity theme.
 

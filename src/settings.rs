@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
-use crate::capture::Mode;
+use crate::capture::{Mode, Rect};
 
 #[derive(Serialize)]
 pub(crate) struct Locations {
@@ -19,6 +19,25 @@ fn preference(mode: Mode) -> Result<PathBuf> {
     };
     let config = dirs::config_dir().context("Could not locate the user config folder.")?;
     Ok(config.join("shotcake").join(key))
+}
+
+fn region_state(platform: &str) -> Result<PathBuf> {
+    let state = dirs::state_dir().context("Could not locate the user state folder.")?;
+    Ok(state
+        .join("shotcake")
+        .join(format!("region-{platform}.json")))
+}
+
+fn persist_preference(path: PathBuf, value: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("Could not locate the settings folder.")?;
+    std::fs::create_dir_all(parent)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(value)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path)?;
+    Ok(())
 }
 
 fn default_folder(mode: Mode) -> Result<PathBuf> {
@@ -61,16 +80,7 @@ pub(crate) fn set_folder(mode: Mode, folder: &Path) -> Result<()> {
         bail!("The selected path is not a folder.");
     }
 
-    let preference = preference(mode)?;
-    let config = preference
-        .parent()
-        .context("Could not locate the settings folder.")?;
-    std::fs::create_dir_all(config)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(config)?;
-    write!(temporary, "{}", folder.display())?;
-    temporary.as_file().sync_all()?;
-    temporary.persist(preference)?;
-    Ok(())
+    persist_preference(preference(mode)?, folder.display().to_string().as_bytes())
 }
 
 pub(crate) fn reset_folder(mode: Mode) -> Result<()> {
@@ -79,4 +89,18 @@ pub(crate) fn reset_folder(mode: Mode) -> Result<()> {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error).context("Could not reset the capture folder."),
     }
+}
+
+pub(crate) fn region(platform: &str) -> Result<Option<Rect>> {
+    let path = region_state(platform)?;
+    match std::fs::read(&path) {
+        Ok(value) => serde_json::from_slice(&value)
+            .with_context(|| format!("Invalid selection in {}", path.display())),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("Could not read {}", path.display())),
+    }
+}
+
+pub(crate) fn set_region(platform: &str, rect: Rect) -> Result<()> {
+    persist_preference(region_state(platform)?, &serde_json::to_vec(&rect)?)
 }

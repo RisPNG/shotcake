@@ -242,6 +242,21 @@ impl Desktop {
         Ok(())
     }
 
+    pub fn window_rect(&self, window: Window) -> Result<Rect> {
+        let connection = &self.connection;
+        let root = connection.setup().roots[self.screen].root;
+        let geometry = connection.get_geometry(window)?;
+        let origin = connection.translate_coordinates(window, root, 0, 0)?;
+        let geometry = geometry.reply()?;
+        let origin = origin.reply()?;
+        Ok(Rect {
+            x: i32::from(origin.dst_x),
+            y: i32::from(origin.dst_y),
+            width: u32::from(geometry.width),
+            height: u32::from(geometry.height),
+        })
+    }
+
     pub fn outline_region(&self, rect: Rect, [red, green, blue]: [u16; 3]) -> Result<()> {
         let connection = &self.connection;
         let screen = &connection.setup().roots[self.screen];

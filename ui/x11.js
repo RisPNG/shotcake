@@ -9,11 +9,15 @@ import Pango from 'gi://Pango';
 Gdk.set_allowed_backends('x11');
 
 const executable = GLib.getenv('SHOTCAKE_BIN') ?? 'shotcake';
-const application = new Gtk.Application({application_id: 'com.rispeng.Shotcake.X11'});
-const decoder = new TextDecoder();
+const version = GLib.getenv('SHOTCAKE_VERSION') ?? 'development';
+// An earlier version can still be running as the X11 clipboard owner.
+const application = new Gtk.Application({
+    application_id: `com.rispeng.Shotcake.X11.v${version.replace(/[^a-zA-Z0-9]/g, '_')}`,
+});
 const encoder = new TextEncoder();
+const overlaySettlingTime = 70;
 Gio._promisify(Gdk.Clipboard.prototype, 'store_async', 'store_finish');
-Gio._promisify(Gio.InputStream.prototype, 'read_bytes_async', 'read_bytes_finish');
+Gio._promisify(Gio.DataInputStream.prototype, 'read_line_async', 'read_line_finish_utf8');
 Gio._promisify(Gio.Subprocess.prototype, 'wait_async', 'wait_finish');
 
 let selector;
@@ -55,23 +59,24 @@ async function copyResult(path, recording) {
     const file = Gio.File.new_for_path(path);
     let provider;
     if (recording) {
+        const uri = file.get_uri();
+        const filePath = file.get_path();
         const files = new GObject.Value();
         files.init(Gdk.FileList.$gtype);
         files.set_boxed(Gdk.FileList.new_from_array([file]));
         provider = Gdk.ContentProvider.new_union([
             Gdk.ContentProvider.new_for_value(files),
-            Gdk.ContentProvider.new_for_bytes(
-                'text/uri-list',
-                GLib.Bytes.new(encoder.encode(file.get_uri() + '\r\n')),
-            ),
-            Gdk.ContentProvider.new_for_bytes(
-                'x-special/gnome-copied-files',
-                GLib.Bytes.new(encoder.encode('copy\n' + file.get_uri())),
-            ),
-            Gdk.ContentProvider.new_for_bytes(
-                'application/x-kde-cutselection',
-                GLib.Bytes.new(encoder.encode('0')),
-            ),
+            ...[
+                ['text/uri-list', uri + '\r\n'],
+                ['text/plain;charset=utf-8', filePath],
+                ['text/plain', filePath],
+                ['x-special/gnome-copied-files', 'copy\n' + uri],
+                ['application/x-kde-cutselection', '0'],
+                ['application/x-tde-urilist', uri + '\r\n\0'],
+                ['application/x-tde-cutselection', '0\0'],
+            ].map(([format, data]) => Gdk.ContentProvider.new_for_bytes(
+                format, GLib.Bytes.new(encoder.encode(data)),
+            )),
         ]);
     } else {
         const image = new GObject.Value();
@@ -111,17 +116,17 @@ async function copyResult(path, recording) {
     }
 }
 
-async function captureOutput(stream) {
-    const buffer = new Uint8Array(8192);
-    let used = 0;
+async function captureOutput(stream, onPaused) {
+    const input = new Gio.DataInputStream({base_stream: stream});
+    let output = '';
     while (true) {
-        const bytes = await stream.read_bytes_async(buffer.length, GLib.PRIORITY_DEFAULT, null);
-        if (!bytes.get_size())
-            return decoder.decode(buffer.subarray(0, used)).trim();
-        const data = bytes.get_data();
-        const retained = data.subarray(0, buffer.length - used);
-        buffer.set(retained, used);
-        used += retained.length;
+        const [line] = await input.read_line_async(GLib.PRIORITY_DEFAULT, null);
+        if (line === null)
+            return output.trim();
+        if (onPaused && line === 'shotcake:paused')
+            onPaused();
+        else if (output.length < 8192)
+            output += (line + '\n').slice(0, 8192 - output.length);
     }
 }
 
@@ -144,6 +149,7 @@ function notifySaved(path, recording) {
 }
 
 function placeOverlay(window, edge, monitor) {
+    let reposition;
     window.connect('realize', () => {
         const surface = window.get_surface();
         let placementPending = false;
@@ -164,9 +170,42 @@ function placeOverlay(window, edge, monitor) {
                 return GLib.SOURCE_REMOVE;
             });
         };
+        reposition = schedulePlacement;
         window.connect('map', schedulePlacement);
         surface.connect('layout', schedulePlacement);
     });
+    return target => {
+        monitor = target;
+        reposition?.();
+    };
+}
+
+function settleOverlays() {
+    Gdk.Display.get_default().sync();
+    return new Promise(resolve => GLib.timeout_add(GLib.PRIORITY_DEFAULT, overlaySettlingTime, () => {
+        resolve();
+        return GLib.SOURCE_REMOVE;
+    }));
+}
+
+function captureOverlaps(area, window) {
+    return area.x < window.x + window.width && window.x < area.x + area.width
+        && area.y < window.y + window.height && window.y < area.y + area.height;
+}
+
+function toolbarFitsOutsideCapture() {
+    if (!job.captureRect)
+        return true;
+    if (!toolbar.window.get_mapped())
+        return false;
+    try {
+        const surface = toolbar.window.get_surface();
+        const occupied = JSON.parse(runCommand(['x11-window-rect', String(surface.get_xid())]));
+        return !captureOverlaps(job.captureRect, occupied);
+    } catch (error) {
+        console.error(error.message);
+        return false;
+    }
 }
 
 function showRegionOutline(window, recording = false) {
@@ -198,15 +237,23 @@ function startCapture() {
 
     const recording = selector.record.active;
     const args = ['capture-x11', recording ? 'record' : 'shot', selector.target];
+    let captureRect;
+    let captureMonitor;
     switch (selector.target) {
     case 'window':
         args.push(String(layout.windows[selector.windows.selected].id));
         break;
     case 'region':
         args.push(...[region.x, region.y, region.width, region.height].map(String));
+        captureRect = region;
         break;
-    case 'monitor':
-        args.push(layout.monitors[selector.monitors.selected].id);
+    case 'monitor': {
+        captureMonitor = layout.monitors[selector.monitors.selected].id;
+        args.push(captureMonitor);
+        break;
+    }
+    case 'all':
+        captureRect = layout.bounds;
         break;
     }
     if (selector.cursor.active)
@@ -217,20 +264,54 @@ function startCapture() {
         args.push(toolbar.system.active ? '--system-audio' : '--system-muted');
 
     application.hold();
-    job = {process: null, recording, elapsed: 0, started: null, finishing: false};
+    job = {
+        process: null,
+        recording,
+        captureRect,
+        captureMonitor,
+        keepToolbar: false,
+        elapsed: 0,
+        started: null,
+        finishing: false,
+    };
     selector.window.hide();
-    toolbar?.window.hide();
+    if (!recording || selector.target === 'all')
+        toolbar?.window.hide();
+    else
+        toolbar.refresh();
     showRegionOutline();
-    Gdk.Display.get_default().sync();
-    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 70, () => {
-        void capture(args, recording);
-        return GLib.SOURCE_REMOVE;
-    });
+    void capture(args, recording);
 }
 
 async function capture(args, recording) {
     let path;
     try {
+        await settleOverlays();
+        if (recording && selector.target !== 'all') {
+            const displays = job.captureRect || job.captureMonitor
+                ? JSON.parse(runCommand(['x11-layout'])).monitors
+                : [];
+            if (job.captureMonitor) {
+                job.captureRect = displays.find(monitor => monitor.id === job.captureMonitor)?.rect;
+                if (!job.captureRect)
+                    throw new Error('The selected screen is no longer connected.');
+            }
+            job.keepToolbar = toolbarFitsOutsideCapture();
+            if (!job.keepToolbar) {
+                const alternate = displays.find(
+                    monitor => monitor.id !== layout.active_monitor && !captureOverlaps(job.captureRect, monitor.rect),
+                );
+                if (alternate) {
+                    toolbar.placeOn(alternate.id);
+                    await settleOverlays();
+                    job.keepToolbar = toolbarFitsOutsideCapture();
+                }
+            }
+            if (!job.keepToolbar) {
+                toolbar.window.hide();
+                await settleOverlays();
+            }
+        }
         let flags = Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE;
         if (recording)
             flags |= Gio.SubprocessFlags.STDIN_PIPE;
@@ -239,14 +320,18 @@ async function capture(args, recording) {
         if (recording) {
             job.started = GLib.get_monotonic_time();
             toolbar.refresh();
-            toolbar.window.present();
             showRegionOutline(toolbar.window, true);
         }
 
         const [, output, stderr] = await Promise.all([
             process.wait_async(null),
             captureOutput(process.get_stdout_pipe()),
-            captureOutput(process.get_stderr_pipe()),
+            captureOutput(process.get_stderr_pipe(), () => {
+                if (job.revealPending) {
+                    job.revealPending = false;
+                    toolbar.window.present();
+                }
+            }),
         ]);
         if (!process.get_successful())
             throw new Error(stderr || 'The capture failed.');
@@ -262,9 +347,10 @@ async function capture(args, recording) {
         showError(path ? new Error(`Saved to ${path}\nCould not copy to the clipboard. ${error.message}`) : error);
     } finally {
         job = null;
-        if (selector.window.visible)
+        if (selector.window.visible) {
+            toolbar?.placeOn(layout.active_monitor);
             updateSelector();
-        else {
+        } else {
             toolbar?.window.destroy();
             toolbar = null;
             selector.window.destroy();
@@ -284,6 +370,15 @@ function recordingCommand(command) {
         showError(error);
         return false;
     }
+}
+
+function pauseRecording(reveal = false) {
+    if (!recordingCommand('pause'))
+        return;
+    job.elapsed += GLib.get_monotonic_time() - job.started;
+    job.started = null;
+    job.revealPending = reveal;
+    toolbar.refresh();
 }
 
 function pickRegion() {
@@ -306,6 +401,8 @@ function pickRegion() {
                 if (!child.get_successful())
                     throw new Error(stderr.trim());
                 region = JSON.parse(stdout) ?? region;
+                if (stderr.trim())
+                    showError(new Error(stderr.trim()));
             } catch (error) {
                 showError(error);
             } finally {
@@ -506,7 +603,7 @@ function makeRecordingToolbar() {
         decorated: false,
         resizable: false,
     });
-    placeOverlay(window, 'top', layout.active_monitor);
+    const placeOn = placeOverlay(window, 'top', layout.active_monitor);
     const controls = new Gtk.Box({
         orientation: Gtk.Orientation.HORIZONTAL,
         spacing: 6,
@@ -520,15 +617,29 @@ function makeRecordingToolbar() {
     start.connect('clicked', startCapture);
 
     const pause = new Gtk.Button({tooltip_text: 'Pause Recording'});
-    pause.connect('clicked', () => {
-        const pausing = job.started !== null;
-        if (!recordingCommand(pausing ? 'pause' : 'resume'))
+    pause.connect('clicked', async () => {
+        if (job.started !== null) {
+            pauseRecording();
             return;
-        const now = GLib.get_monotonic_time();
-        if (pausing)
-            job.elapsed += now - job.started;
-        job.started = pausing ? null : now;
-        refresh();
+        }
+        const resuming = job;
+        try {
+            if (!job.keepToolbar || !toolbarFitsOutsideCapture()) {
+                job.keepToolbar = false;
+                job.resuming = true;
+                window.hide();
+                await settleOverlays();
+            }
+            if (job !== resuming)
+                return;
+            job.resuming = false;
+            if (recordingCommand('resume')) {
+                job.started = GLib.get_monotonic_time();
+                refresh();
+            }
+        } catch (error) {
+            showError(error);
+        }
     });
 
     const stop = new Gtk.Button({icon_name: 'media-playback-stop-symbolic', tooltip_text: 'Stop and Save'});
@@ -556,7 +667,7 @@ function makeRecordingToolbar() {
         sources.append_item(item);
     }
     const selection = Gio.SimpleAction.new_stateful('input', new GLib.VariantType('s'), new GLib.Variant('s', ''));
-    const state = {window, mic, inputDevice: audio.inputs[0]?.id};
+    const state = {window, mic, placeOn, inputDevice: audio.inputs[0]?.id};
     selection.connect('activate', (_, value) => {
         const device = value.get_string()[0];
         if (device)
@@ -623,8 +734,8 @@ function makeRecordingToolbar() {
     window.set_child(controls);
 
     function refresh() {
-        const active = Boolean(job?.process);
-        const finishing = Boolean(job?.finishing);
+        const active = Boolean(job?.recording);
+        const finishing = active && (!job.process || job.finishing);
         const running = active && job.started !== null;
         const microseconds = active ? job.elapsed + (running ? GLib.get_monotonic_time() - job.started : 0) : 0;
         const seconds = Math.floor(microseconds / 1000000);
@@ -655,8 +766,17 @@ function makeRecordingToolbar() {
 
 application.connect('activate', () => {
     if (job) {
-        if (job.recording && job.process && !job.finishing)
-            toolbar.window.present();
+        if (job.recording && job.process && !job.finishing && !job.resuming) {
+            if (!job.captureRect || job.started === null && !job.revealPending) {
+                toolbar.window.present();
+            } else if (job.started !== null) {
+                if (!toolbarFitsOutsideCapture()) {
+                    job.keepToolbar = false;
+                    toolbar.window.hide();
+                }
+                pauseRecording(true);
+            }
+        }
         return;
     }
     if (picking)
@@ -674,6 +794,25 @@ application.connect('activate', () => {
             width: Math.floor(rect.width / 2),
             height: Math.floor(rect.height / 2),
         };
+        try {
+            const saved = JSON.parse(runCommand(['region', 'x11']));
+            if (saved) {
+                const bounds = layout.bounds;
+                const x = Math.max(bounds.x, saved.x);
+                const y = Math.max(bounds.y, saved.y);
+                const clipped = {
+                    x,
+                    y,
+                    width: Math.min(bounds.x + bounds.width, saved.x + saved.width) - x,
+                    height: Math.min(bounds.y + bounds.height, saved.y + saved.height) - y,
+                };
+                if (clipped.width > 0 && clipped.height > 0 &&
+                    layout.monitors.some(({rect}) => captureOverlaps(clipped, rect)))
+                    region = clipped;
+            }
+        } catch (error) {
+            console.warn(error.message);
+        }
         selector = makeSelector();
         updateSelector();
         selector.window.present();
