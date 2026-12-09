@@ -496,6 +496,7 @@ impl CapturePipeline {
                     })?;
                 paused = now_paused;
                 next_frame = Instant::now();
+                // Shotcake 0.2.1 can start a new worker after the binary is upgraded.
                 if paused && matches!(frames, RecordingFrames::Rgba { .. }) {
                     eprintln!("shotcake:paused");
                 }

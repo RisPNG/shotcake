@@ -2,8 +2,8 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Gtk from 'gi://Gtk?version=4.0';
 
-const app = new Gtk.Application({application_id: 'com.rispeng.Shotcake.Settings'});
 const binary = GLib.getenv('SHOTCAKE_BIN') ?? 'shotcake';
+let window;
 
 function preferences(...args) {
     const child = Gio.Subprocess.new(
@@ -16,17 +16,22 @@ function preferences(...args) {
     return stdout;
 }
 
-app.connect('activate', () => {
-    if (app.active_window) {
-        app.active_window.present();
+export function showSettings(application) {
+    if (window) {
+        window.present();
         return;
     }
 
-    const window = new Gtk.ApplicationWindow({
-        application: app,
+    const settings = new Gtk.ApplicationWindow({
+        application,
         title: 'Shotcake Settings',
         default_width: 540,
         icon_name: 'com.rispeng.Shotcake',
+    });
+    window = settings;
+    settings.connect('close-request', () => {
+        window = null;
+        return false;
     });
     const layout = new Gtk.Box({
         orientation: Gtk.Orientation.VERTICAL,
@@ -62,7 +67,7 @@ app.connect('activate', () => {
             const dialog = new Gtk.FileDialog({title: `Save ${title.toLowerCase()} to`});
             if (path.text && GLib.file_test(path.text, GLib.FileTest.IS_DIR))
                 dialog.initial_folder = Gio.File.new_for_path(path.text);
-            dialog.select_folder(window, null, (request, result) => {
+            dialog.select_folder(settings, null, (request, result) => {
                 try {
                     const folder = request.select_folder_finish(result).get_path();
                     if (!folder)
@@ -90,8 +95,6 @@ app.connect('activate', () => {
 
     layout.append(grid);
     layout.append(message);
-    window.set_child(layout);
-    window.present();
-});
-
-app.run([]);
+    settings.set_child(layout);
+    settings.present();
+}

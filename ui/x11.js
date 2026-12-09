@@ -5,14 +5,16 @@ import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Gtk from 'gi://Gtk?version=4.0';
 import Pango from 'gi://Pango';
+import System from 'system';
+
+import {showSettings} from './settings.js';
 
 Gdk.set_allowed_backends('x11');
 
 const executable = GLib.getenv('SHOTCAKE_BIN') ?? 'shotcake';
-const version = GLib.getenv('SHOTCAKE_VERSION') ?? 'development';
-// An earlier version can still be running as the X11 clipboard owner.
+const wantsSettings = ARGV[0] === 'settings';
 const application = new Gtk.Application({
-    application_id: `com.rispeng.Shotcake.X11.v${version.replace(/[^a-zA-Z0-9]/g, '_')}`,
+    application_id: 'com.rispeng.Shotcake',
 });
 const encoder = new TextEncoder();
 const overlaySettlingTime = 70;
@@ -28,6 +30,7 @@ let outline;
 let job;
 let picking = false;
 let clipboardHold;
+let openSettingsOnActivation = false;
 
 const captureTargets = [
     {label: 'Selection', icon: 'edit-select-all-symbolic', argument: 'region'},
@@ -116,16 +119,14 @@ async function copyResult(path, recording) {
     }
 }
 
-async function captureOutput(stream, onPaused) {
+async function captureOutput(stream) {
     const input = new Gio.DataInputStream({base_stream: stream});
     let output = '';
     while (true) {
         const [line] = await input.read_line_async(GLib.PRIORITY_DEFAULT, null);
         if (line === null)
             return output.trim();
-        if (onPaused && line === 'shotcake:paused')
-            onPaused();
-        else if (output.length < 8192)
+        if (output.length < 8192)
             output += (line + '\n').slice(0, 8192 - output.length);
     }
 }
@@ -193,21 +194,6 @@ function captureOverlaps(area, window) {
         && area.y < window.y + window.height && window.y < area.y + area.height;
 }
 
-function toolbarFitsOutsideCapture() {
-    if (!job.captureRect)
-        return true;
-    if (!toolbar.window.get_mapped())
-        return false;
-    try {
-        const surface = toolbar.window.get_surface();
-        const occupied = JSON.parse(runCommand(['x11-window-rect', String(surface.get_xid())]));
-        return !captureOverlaps(job.captureRect, occupied);
-    } catch (error) {
-        console.error(error.message);
-        return false;
-    }
-}
-
 function showRegionOutline(window, recording = false) {
     const selected = window && selector.target === 'region' ? region : null;
     if (outline && outline.region === selected && outline.recording === recording)
@@ -237,7 +223,6 @@ function startCapture() {
 
     const recording = selector.record.active;
     const args = ['capture-x11', recording ? 'record' : 'shot', selector.target];
-    let captureRect;
     let captureMonitor;
     switch (selector.target) {
     case 'window':
@@ -245,15 +230,10 @@ function startCapture() {
         break;
     case 'region':
         args.push(...[region.x, region.y, region.width, region.height].map(String));
-        captureRect = region;
         break;
-    case 'monitor': {
+    case 'monitor':
         captureMonitor = layout.monitors[selector.monitors.selected].id;
         args.push(captureMonitor);
-        break;
-    }
-    case 'all':
-        captureRect = layout.bounds;
         break;
     }
     if (selector.cursor.active)
@@ -264,52 +244,37 @@ function startCapture() {
         args.push(toolbar.system.active ? '--system-audio' : '--system-muted');
 
     application.hold();
-    job = {
-        process: null,
-        recording,
-        captureRect,
-        captureMonitor,
-        keepToolbar: false,
-        elapsed: 0,
-        started: null,
-        finishing: false,
-    };
+    job = {process: null, recording, elapsed: 0, started: null, finishing: false};
     selector.window.hide();
-    if (!recording || selector.target === 'all')
-        toolbar?.window.hide();
-    else
+    if (recording)
         toolbar.refresh();
     showRegionOutline();
-    void capture(args, recording);
+    void capture(args, recording, captureMonitor);
 }
 
-async function capture(args, recording) {
+async function capture(args, recording, captureMonitor) {
     let path;
     try {
         await settleOverlays();
-        if (recording && selector.target !== 'all') {
-            const displays = job.captureRect || job.captureMonitor
-                ? JSON.parse(runCommand(['x11-layout'])).monitors
-                : [];
-            if (job.captureMonitor) {
-                job.captureRect = displays.find(monitor => monitor.id === job.captureMonitor)?.rect;
-                if (!job.captureRect)
-                    throw new Error('The selected screen is no longer connected.');
-            }
-            job.keepToolbar = toolbarFitsOutsideCapture();
-            if (!job.keepToolbar) {
-                const alternate = displays.find(
-                    monitor => monitor.id !== layout.active_monitor && !captureOverlaps(job.captureRect, monitor.rect),
+        if (recording && (captureMonitor || selector.target === 'region')) {
+            try {
+                const {monitors} = JSON.parse(runCommand(['x11-layout']));
+                const captured = captureMonitor
+                    ? monitors.find(monitor => monitor.id === captureMonitor)?.rect
+                    : region;
+                const alternate = captured && monitors.find(
+                    monitor => monitor.id !== layout.active_monitor && !captureOverlaps(captured, monitor.rect),
                 );
                 if (alternate) {
-                    toolbar.placeOn(alternate.id);
-                    await settleOverlays();
-                    job.keepToolbar = toolbarFitsOutsideCapture();
+                    const surface = toolbar.window.get_surface();
+                    const occupied = JSON.parse(runCommand(['x11-window-rect', String(surface.get_xid())]));
+                    if (captureOverlaps(captured, occupied)) {
+                        toolbar.placeOn(alternate.id);
+                        await settleOverlays();
+                    }
                 }
-            }
-            if (!job.keepToolbar) {
-                toolbar.window.hide();
-                await settleOverlays();
+            } catch (error) {
+                console.warn(error.message);
             }
         }
         let flags = Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE;
@@ -326,15 +291,12 @@ async function capture(args, recording) {
         const [, output, stderr] = await Promise.all([
             process.wait_async(null),
             captureOutput(process.get_stdout_pipe()),
-            captureOutput(process.get_stderr_pipe(), () => {
-                if (job.revealPending) {
-                    job.revealPending = false;
-                    toolbar.window.present();
-                }
-            }),
+            captureOutput(process.get_stderr_pipe()),
         ]);
-        if (!process.get_successful())
-            throw new Error(stderr || 'The capture failed.');
+        if (!process.get_successful()) {
+            const detail = stderr.split('\n').filter(line => line !== 'shotcake:paused').join('\n');
+            throw new Error(detail || 'The capture failed.');
+        }
         path = output;
         showRegionOutline();
         if (path) {
@@ -370,15 +332,6 @@ function recordingCommand(command) {
         showError(error);
         return false;
     }
-}
-
-function pauseRecording(reveal = false) {
-    if (!recordingCommand('pause'))
-        return;
-    job.elapsed += GLib.get_monotonic_time() - job.started;
-    job.started = null;
-    job.revealPending = reveal;
-    toolbar.refresh();
 }
 
 function pickRegion() {
@@ -554,14 +507,7 @@ function makeSelector() {
     const tools = new Gtk.Box({orientation: Gtk.Orientation.HORIZONTAL, spacing: 4});
     const cursor = new Gtk.ToggleButton({icon_name: 'input-mouse-symbolic', tooltip_text: 'Include pointer'});
     const settings = new Gtk.Button({icon_name: 'emblem-system-symbolic', tooltip_text: 'Settings'});
-    settings.connect('clicked', () => {
-        try {
-            Gio.Subprocess.new([executable, 'settings'], Gio.SubprocessFlags.NONE);
-            window.close();
-        } catch (error) {
-            showError(error);
-        }
-    });
+    settings.set_action_name('app.settings');
     tools.append(cursor);
     tools.append(settings);
     actions.set_end_widget(tools);
@@ -617,29 +563,15 @@ function makeRecordingToolbar() {
     start.connect('clicked', startCapture);
 
     const pause = new Gtk.Button({tooltip_text: 'Pause Recording'});
-    pause.connect('clicked', async () => {
-        if (job.started !== null) {
-            pauseRecording();
+    pause.connect('clicked', () => {
+        const pausing = job.started !== null;
+        if (!recordingCommand(pausing ? 'pause' : 'resume'))
             return;
-        }
-        const resuming = job;
-        try {
-            if (!job.keepToolbar || !toolbarFitsOutsideCapture()) {
-                job.keepToolbar = false;
-                job.resuming = true;
-                window.hide();
-                await settleOverlays();
-            }
-            if (job !== resuming)
-                return;
-            job.resuming = false;
-            if (recordingCommand('resume')) {
-                job.started = GLib.get_monotonic_time();
-                refresh();
-            }
-        } catch (error) {
-            showError(error);
-        }
+        const now = GLib.get_monotonic_time();
+        if (pausing)
+            job.elapsed += now - job.started;
+        job.started = pausing ? null : now;
+        refresh();
     });
 
     const stop = new Gtk.Button({icon_name: 'media-playback-stop-symbolic', tooltip_text: 'Stop and Save'});
@@ -765,18 +697,14 @@ function makeRecordingToolbar() {
 }
 
 application.connect('activate', () => {
+    if (openSettingsOnActivation) {
+        openSettingsOnActivation = false;
+        application.activate_action('settings', null);
+        return;
+    }
     if (job) {
-        if (job.recording && job.process && !job.finishing && !job.resuming) {
-            if (!job.captureRect || job.started === null && !job.revealPending) {
-                toolbar.window.present();
-            } else if (job.started !== null) {
-                if (!toolbarFitsOutsideCapture()) {
-                    job.keepToolbar = false;
-                    toolbar.window.hide();
-                }
-                pauseRecording(true);
-            }
-        }
+        if (job.recording && !job.finishing)
+            toolbar.window.present();
         return;
     }
     if (picking)
@@ -821,4 +749,59 @@ application.connect('activate', () => {
     }
 });
 
-application.run([]);
+const settingsAction = Gio.SimpleAction.new('settings', null);
+settingsAction.connect('activate', () => {
+    showSettings(application);
+    if (!job && !picking)
+        selector?.window.close();
+});
+application.add_action(settingsAction);
+
+const session = Gio.DBus.session;
+application.add_main_option('settings', 0, GLib.OptionFlags.NONE, GLib.OptionArg.NONE, 'Open Settings', null);
+application.connect('handle-local-options', (_application, options) => {
+    if (!options.contains('settings'))
+        return -1;
+    application.register(null);
+    if (application.get_is_remote()) {
+        session.call_sync(application.application_id, application.get_dbus_object_path(), 'org.freedesktop.Application',
+            'ActivateAction', new GLib.Variant('(sava{sv})', ['settings', [], {}]), null,
+            Gio.DBusCallFlags.NO_AUTO_START, -1, null);
+        return 0;
+    }
+    openSettingsOnActivation = true;
+    return -1;
+});
+
+const [names] = session.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
+    'ListNames', null, null, Gio.DBusCallFlags.NONE, -1, null).deepUnpack();
+let delegated = false;
+if (!names.includes(application.application_id)) {
+    // Keep older recordings and clipboard owners alive until they finish.
+    const legacySettings = 'com.rispeng.Shotcake.Settings';
+    const previousApps = ['com.rispeng.Shotcake.X11.v0_2_1', 'com.rispeng.Shotcake.X11'];
+    for (const previous of wantsSettings ? [legacySettings, ...previousApps] : [...previousApps, legacySettings]) {
+        if (!names.includes(previous))
+            continue;
+        if (wantsSettings && previous !== legacySettings) {
+            console.error('An earlier Shotcake is still running. Close its windows and copy something else before opening the new Settings.');
+            System.exit(1);
+        }
+        if (!wantsSettings && previous === legacySettings) {
+            console.error('Close the earlier Shotcake Settings window before opening the capture selector.');
+            System.exit(1);
+        }
+        try {
+            session.call_sync(previous, '/' + previous.replaceAll('.', '/'), 'org.freedesktop.Application',
+                'Activate', new GLib.Variant('(a{sv})', [{}]), null, Gio.DBusCallFlags.NO_AUTO_START, -1, null);
+            delegated = true;
+            break;
+        } catch (error) {
+            if (!error.matches(Gio.DBusError, Gio.DBusError.NAME_HAS_NO_OWNER) &&
+                !error.matches(Gio.DBusError, Gio.DBusError.SERVICE_UNKNOWN))
+                throw error;
+        }
+    }
+}
+if (!delegated)
+    System.exit(application.run(wantsSettings ? ['shotcake', '--settings'] : ['shotcake']));

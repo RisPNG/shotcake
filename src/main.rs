@@ -3,6 +3,7 @@ mod linux;
 mod settings;
 
 use std::io::BufRead;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -28,7 +29,7 @@ fn run() -> Result<()> {
     match args.as_slice() {
         [] | ["show"] => {
             if is_x11() {
-                open_gtk("x11.js")
+                open_gtk("x11.js", &[])
             } else {
                 let status = Command::new("gdbus")
                     .args([
@@ -58,8 +59,9 @@ fn run() -> Result<()> {
             println!("Shotcake {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        ["settings"] => open_gtk("settings.js"),
-        ["x11"] if is_x11() => open_gtk("x11.js"),
+        ["settings"] if is_x11() => open_gtk("x11.js", &["settings"]),
+        ["settings"] => open_gtk("settings-app.js", &[]),
+        ["x11"] if is_x11() => open_gtk("x11.js", &[]),
         ["x11-layout"] => {
             println!(
                 "{}",
@@ -149,7 +151,7 @@ fn is_x11() -> bool {
     }
 }
 
-fn open_gtk(script: &str) -> Result<()> {
+fn open_gtk(script: &str, arguments: &[&str]) -> Result<()> {
     let exe = std::env::current_exe()?;
     let installed_script = exe
         .ancestors()
@@ -164,17 +166,13 @@ fn open_gtk(script: &str) -> Result<()> {
             .join("ui")
             .join(script),
     };
-    let status = Command::new("gjs")
+    let error = Command::new("gjs")
         .arg("-m")
         .arg(&path)
+        .args(arguments)
         .env("SHOTCAKE_BIN", exe)
-        .env("SHOTCAKE_VERSION", env!("CARGO_PKG_VERSION"))
-        .status()
-        .with_context(|| format!("Could not start {}", path.display()))?;
-    if !status.success() {
-        bail!("The Shotcake window closed with {status}.");
-    }
-    Ok(())
+        .exec();
+    Err(error).with_context(|| format!("Could not start {}", path.display()))
 }
 
 fn recording_control() -> Result<Arc<media::RecordingControl>> {
