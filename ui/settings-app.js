@@ -1,7 +1,7 @@
 import Gtk from 'gi://Gtk?version=4.0';
+import System from 'system';
 
-import {showSettings} from './settings.js';
+import {runApplication} from './application.js';
 
 const application = new Gtk.Application({application_id: 'com.rispeng.Shotcake.Settings'});
-application.connect('activate', () => showSettings(application));
-application.run([]);
+System.exit(runApplication(application));

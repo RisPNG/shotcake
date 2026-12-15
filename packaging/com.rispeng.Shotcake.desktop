@@ -6,8 +6,12 @@ Exec=shotcake show
 Icon=com.rispeng.Shotcake
 Terminal=false
 Categories=Utility;
-Actions=Settings;
+Actions=Settings;About;
 
 [Desktop Action Settings]
 Name=Settings
 Exec=shotcake settings
+
+[Desktop Action About]
+Name=About Shotcake
+Exec=shotcake about

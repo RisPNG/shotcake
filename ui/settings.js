@@ -1,3 +1,4 @@
+import Gdk from 'gi://Gdk?version=4.0';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Gtk from 'gi://Gtk?version=4.0';
@@ -42,7 +43,7 @@ export function showSettings(application) {
         margin_end: 18,
     });
     const grid = new Gtk.Grid({column_spacing: 8, row_spacing: 12});
-    const message = new Gtk.Label({xalign: 0, wrap: true, selectable: true});
+    const message = new Gtk.Label({xalign: 0, wrap: true, selectable: true, hexpand: true});
 
     for (const [row, title, key, mode] of [
         [0, 'Screenshots', 'pictures', 'shot'],
@@ -94,7 +95,51 @@ export function showSettings(application) {
     }
 
     layout.append(grid);
-    layout.append(message);
+    const footer = new Gtk.Box({spacing: 12});
+    footer.append(message);
+    footer.append(new Gtk.Button({
+        label: 'About Shotcake',
+        action_name: 'app.about',
+        valign: Gtk.Align.CENTER,
+    }));
+    layout.append(footer);
     settings.set_child(layout);
     settings.present();
+}
+
+export function showAbout(application) {
+    const existing = application.get_windows().find(view => view instanceof Gtk.AboutDialog);
+    if (existing) {
+        existing.present();
+        return;
+    }
+
+    const info = JSON.parse(GLib.getenv('SHOTCAKE_ABOUT'));
+    const desktop = GLib.getenv('XDG_CURRENT_DESKTOP');
+    const session = GLib.getenv('XDG_SESSION_TYPE');
+    const display = {x11: 'X11', wayland: 'Wayland'}[session] ?? session;
+    const system = [
+        `Shotcake ${info.version} (${info.architecture})`,
+        GLib.get_os_info('PRETTY_NAME'),
+        [desktop, display].filter(Boolean).join(' on '),
+        `GTK ${Gtk.get_major_version()}.${Gtk.get_minor_version()}.${Gtk.get_micro_version()}`,
+        info.gstreamer,
+    ].filter(Boolean).join('\n');
+    const about = new Gtk.AboutDialog({
+        application,
+        transient_for: window ?? null,
+        program_name: 'Shotcake',
+        version: info.version,
+        comments: info.description,
+        website: info.repository,
+        website_label: 'Shotcake on GitHub',
+        license: info.license,
+        wrap_license: true,
+        system_information: system,
+        icon_name: 'com.rispeng.Shotcake',
+        logo_icon_name: 'com.rispeng.Shotcake',
+    });
+    if (info.logo)
+        about.logo = Gdk.Texture.new_from_filename(info.logo);
+    about.present();
 }

@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use crate::capture::{CaptureOutcome, Frame, Mode, Rect, Target};
 use crate::linux::{media, x11};
 
-const HELP: &str = "Shotcake\n\nUsage:\n  shotcake show        Open the capture selector\n  shotcake settings    Choose where captures are saved\n  shotcake --version   Show the installed version";
+const HELP: &str = "Shotcake\n\nUsage:\n  shotcake show        Open the capture selector\n  shotcake settings    Choose where captures are saved\n  shotcake about       Open About Shotcake\n  shotcake --version   Show the installed version";
 
 fn main() {
     if let Err(error) = run() {
@@ -59,8 +59,8 @@ fn run() -> Result<()> {
             println!("Shotcake {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        ["settings"] if is_x11() => open_gtk("x11.js", &["settings"]),
-        ["settings"] => open_gtk("settings-app.js", &[]),
+        ["settings" | "about"] if is_x11() => open_gtk("x11.js", &args),
+        ["settings" | "about"] => open_gtk("settings-app.js", &args),
         ["x11"] if is_x11() => open_gtk("x11.js", &[]),
         ["x11-layout"] => {
             println!(
@@ -153,24 +153,42 @@ fn is_x11() -> bool {
 
 fn open_gtk(script: &str, arguments: &[&str]) -> Result<()> {
     let exe = std::env::current_exe()?;
-    let installed_script = exe
+    let share = exe
         .ancestors()
         .nth(2)
         .context("Could not locate the installation prefix.")?
-        .join("share/shotcake/ui")
-        .join(script);
-    let path = match std::env::var_os("SHOTCAKE_UI_DIR") {
-        Some(path) => PathBuf::from(path).join(script),
-        None if installed_script.is_file() => installed_script,
-        None => Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("ui")
-            .join(script),
+        .join("share");
+    let installed_script = share.join("shotcake/ui").join(script);
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let (path, logo) = if installed_script.is_file() {
+        (
+            installed_script,
+            share.join("icons/hicolor/512x512/apps/com.rispeng.Shotcake.png"),
+        )
+    } else {
+        (
+            source.join("ui").join(script),
+            source.join("assets/shotcake.png"),
+        )
     };
+    let path = std::env::var_os("SHOTCAKE_UI_DIR")
+        .map(|dir| PathBuf::from(dir).join(script))
+        .unwrap_or(path);
+    let about = serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "description": env!("CARGO_PKG_DESCRIPTION"),
+        "repository": env!("CARGO_PKG_REPOSITORY"),
+        "license": include_str!("../LICENSE"),
+        "architecture": std::env::consts::ARCH,
+        "gstreamer": gstreamer::version_string().as_str(),
+        "logo": logo.is_file().then_some(logo),
+    });
     let error = Command::new("gjs")
         .arg("-m")
         .arg(&path)
         .args(arguments)
         .env("SHOTCAKE_BIN", exe)
+        .env("SHOTCAKE_ABOUT", about.to_string())
         .exec();
     Err(error).with_context(|| format!("Could not start {}", path.display()))
 }

@@ -18,6 +18,8 @@ The Rust executable owns target geometry, capture destinations, and file finalis
 
 ## Verify
 
+Open **About Shotcake** from Settings, then run `shotcake about` and check that the same window comes forward. On a fresh launch, check the version against `shotcake --version`. Verify the logo, licence, and system details in both a checkout and an installed package.
+
 Run `shotcake show` from each display and check the bottom selector and top recording bar. Exercise both capture modes with every target on GNOME 48 Wayland and Trinity X11. Draw a selection, close Shotcake, and confirm it restores the rectangle on the next launch. Check the XDG defaults, change both folders in settings, and paste a recording into a file manager after the bar closes. Pause and resume with audio enabled, verify that paused time is absent from the file, and discard a second recording. On X11, run `shotcake show` repeatedly during a recording and check that the same toolbar stays visible and the timer keeps running. Repeat after a capture without a clipboard manager, confirm the same application reopens, and paste the previous capture. Cover a selected window with another app while recording and inspect the video. Check offset displays, mixed resolutions, and theme changes.
 
 ## Package

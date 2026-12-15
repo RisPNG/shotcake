@@ -7,7 +7,7 @@ import Gtk from 'gi://Gtk?version=4.0';
 import Pango from 'gi://Pango';
 import System from 'system';
 
-import {showSettings} from './settings.js';
+import {runApplication} from './application.js';
 
 Gdk.set_allowed_backends('x11');
 
@@ -30,7 +30,6 @@ let outline;
 let job;
 let picking = false;
 let clipboardHold;
-let openSettingsOnActivation = false;
 
 const captureTargets = [
     {label: 'Selection', icon: 'edit-select-all-symbolic', argument: 'region'},
@@ -696,12 +695,7 @@ function makeRecordingToolbar() {
     return state;
 }
 
-application.connect('activate', () => {
-    if (openSettingsOnActivation) {
-        openSettingsOnActivation = false;
-        application.activate_action('settings', null);
-        return;
-    }
+function showSelector() {
     if (job) {
         if (job.recording && !job.finishing)
             toolbar.window.present();
@@ -747,32 +741,9 @@ application.connect('activate', () => {
     } catch (error) {
         showError(error);
     }
-});
-
-const settingsAction = Gio.SimpleAction.new('settings', null);
-settingsAction.connect('activate', () => {
-    showSettings(application);
-    if (!job && !picking)
-        selector?.window.close();
-});
-application.add_action(settingsAction);
+}
 
 const session = Gio.DBus.session;
-application.add_main_option('settings', 0, GLib.OptionFlags.NONE, GLib.OptionArg.NONE, 'Open Settings', null);
-application.connect('handle-local-options', (_application, options) => {
-    if (!options.contains('settings'))
-        return -1;
-    application.register(null);
-    if (application.get_is_remote()) {
-        session.call_sync(application.application_id, application.get_dbus_object_path(), 'org.freedesktop.Application',
-            'ActivateAction', new GLib.Variant('(sava{sv})', ['settings', [], {}]), null,
-            Gio.DBusCallFlags.NO_AUTO_START, -1, null);
-        return 0;
-    }
-    openSettingsOnActivation = true;
-    return -1;
-});
-
 const [names] = session.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
     'ListNames', null, null, Gio.DBusCallFlags.NONE, -1, null).deepUnpack();
 let delegated = false;
@@ -783,8 +754,8 @@ if (!names.includes(application.application_id)) {
     for (const previous of wantsSettings ? [legacySettings, ...previousApps] : [...previousApps, legacySettings]) {
         if (!names.includes(previous))
             continue;
-        if (wantsSettings && previous !== legacySettings) {
-            console.error('An earlier Shotcake is still running. Close its windows and copy something else before opening the new Settings.');
+        if (ARGV[0] === 'about' || (wantsSettings && previous !== legacySettings)) {
+            console.error('An earlier Shotcake is still running. Close its windows and copy something else before trying again.');
             System.exit(1);
         }
         if (!wantsSettings && previous === legacySettings) {
@@ -803,5 +774,12 @@ if (!names.includes(application.application_id)) {
         }
     }
 }
-if (!delegated)
-    System.exit(application.run(wantsSettings ? ['shotcake', '--settings'] : ['shotcake']));
+if (!delegated) {
+    System.exit(runApplication(application, {
+        showSelector,
+        closeSelector() {
+            if (!job && !picking)
+                selector?.window.close();
+        },
+    }));
+}

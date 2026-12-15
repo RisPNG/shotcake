@@ -14,6 +14,8 @@ The Linux release also includes a tar archive with `bin` and `share` directories
 
 Run `shotcake show` or open Shotcake from your application menu. To assign a shortcut, add `shotcake show` as a custom command in your desktop's keyboard settings and choose your key. The desktop owns the binding. After upgrading, if an earlier Shotcake is still running, close its windows and copy something else to release the clipboard. Signing out and back in also reloads Shotcake, including the GNOME extension and the shortcut code from 0.1.0.
 
+To check which version is running, open **Settings** and choose **About Shotcake**, or run `shotcake about`. The **System** tab shows details you can copy when reporting a problem. To check the installed version in a terminal, run `shotcake --version`.
+
 ## Capture
 
 The selector opens at the bottom of the monitor under your pointer. Choose **Screenshot** or **Record**, then pick a source.
