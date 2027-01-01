@@ -1,8 +1,6 @@
-# Shotcake
-
-![Shotcake logo](assets/shotcake.png)
-
-Shotcake takes screenshots and records your screen. Choose what to capture, then Shotcake saves the result, copies it to the clipboard, and closes the capture controls.
+<p align="center"><img src="assets/shotcake.png" width="96" alt=""></p>
+<h1 align="center">Shotcake</h1>
+<p align="center">Take a screenshot or record your screen, then save the result or copy it to the clipboard.</p>
 
 ## Install
 
@@ -35,6 +33,10 @@ PNG screenshots go to your system's Pictures folder and WebM recordings go to Vi
 
 The GNOME selector follows the active Shell theme. The X11 selector and settings use the active GTK theme, which can differ from the Trinity theme.
 
-## Licence
+## Development
 
-Shotcake is available under the [Zero-Clause BSD licence](LICENSE).
+See the [development guide](docs/development.md) for build instructions and checks.
+
+## License
+
+Shotcake uses the [BSD Zero Clause License](LICENSE).
