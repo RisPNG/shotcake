@@ -2,12 +2,13 @@
 
 ## Build
 
+Use the Rust version in [mise.toml](../mise.toml). Run Cargo directly with mise active. If your shell selects the system installation, prefix the Cargo command with `mise exec --`.
 Install [mise](https://mise.jdx.dev/) and the dependencies for your distribution. On Debian 13 or Q4OS 6, install `build-essential`, `pkg-config`, `libgstreamer1.0-dev`, and `libgstreamer-plugins-base1.0-dev`. To run the app, install `gjs`, `gir1.2-gtk-4.0`, `libglib2.0-bin`, `gstreamer1.0-plugins-base`, `gstreamer1.0-plugins-good`, and `gstreamer1.0-pipewire`.
 
 ```sh
 mise install
-mise exec -- cargo build --locked
-mise exec -- cargo test --locked
+cargo build --locked
+cargo test --locked
 ```
 
 From a checkout, `target/debug/shotcake settings` opens the settings window. `target/debug/shotcake show` opens the selector from an X11 session. For GNOME, install `gnome-extension/` as `shotcake@rispeng.com` in your GNOME Shell extensions directory and put the built `shotcake` binary on the Shell session's `PATH`.
@@ -27,8 +28,8 @@ Run `shotcake show` from each display and check the bottom selector and top reco
 The packaging script needs `dpkg-deb`, `file`, `readelf`, and `zip`.
 
 ```sh
-mise exec -- cargo build --locked --release
-mise exec -- ./dev/package.sh
+cargo build --locked --release
+./dev/package.sh
 ```
 
 Packages, the Shell extension ZIP, and a checksum file are written to `dist/`.
